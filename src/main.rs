@@ -29,7 +29,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use config::{Config, Protocol, ServerProfile};
 use remote::Remote;
 use s3::{Entry, Page, Stat};
-use util::{format_size, format_time, is_image, parent_prefix, safe_join};
+use util::{format_size, format_time, is_image, is_svg, parent_prefix, safe_join};
 
 slint::include_modules!();
 
@@ -310,6 +310,20 @@ enum PreviewSource {
     Local(PathBuf),
 }
 
+/// An image the preview shows, or can step to.
+#[derive(Clone)]
+struct PreviewItem {
+    name: String,
+    size: u64,
+    source: PreviewSource,
+}
+
+/// A decoded preview. SVG becomes an image only on the UI thread.
+enum Decoded {
+    Pixels(slint::SharedPixelBuffer<slint::Rgba8Pixel>, u32, u32),
+    Svg(Vec<u8>),
+}
+
 /// The text file open in the editor.
 struct Editor {
     name: String,
@@ -388,6 +402,10 @@ struct State {
     global_status: String,
     /// Bumped per preview; results of older previews are dropped.
     preview_generation: u64,
+    /// The images of the folder the preview was opened in, in list order,
+    /// and the one on screen.
+    preview_items: Vec<PreviewItem>,
+    preview_pos: usize,
     /// Order of every tab's listing.
     sort: SortOrder,
     /// Transfer waiting for the answer to the overwrite question.
@@ -1452,38 +1470,139 @@ impl App {
         self.notify(format!("Copied {count} path(s) to the clipboard."));
     }
 
-    /// Opens the preview overlay and loads the image in the background.
-    fn preview(&self, name: String, size: u64, source: PreviewSource) {
-        if size > MAX_PREVIEW_BYTES {
-            return self.notify(format!(
-                "{name} is too large to preview ({}).",
-                format_size(size)
-            ));
+    /// Previews the image at `index` of the active tab's entries; the
+    /// other images on screen can be stepped to.
+    fn preview_remote(&self, index: usize) {
+        let (items, pos) = {
+            let st = self.state.borrow();
+            let Some(t) = st.active_tab() else { return };
+            let Some(bucket) = &t.bucket else { return };
+            let images = st
+                .visible
+                .iter()
+                .map(|&i| (i, &t.entries[i]))
+                .filter(|(_, e)| !e.is_dir && is_image(&e.name))
+                .map(|(i, e)| {
+                    let item = PreviewItem {
+                        name: e.name.clone(),
+                        size: e.size,
+                        source: PreviewSource::Remote {
+                            client: t.client.clone(),
+                            bucket: bucket.clone(),
+                            key: e.key.clone(),
+                        },
+                    };
+                    (i, item)
+                });
+            preview_list(images, index)
+        };
+        self.open_preview(items, pos);
+    }
+
+    /// Like [`App::preview_remote`], for the local pane.
+    fn preview_local(&self, index: usize) {
+        let (items, pos) = {
+            let st = self.state.borrow();
+            let images = st
+                .local_entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| !e.is_dir && is_image(&e.name))
+                .map(|(i, e)| {
+                    let item = PreviewItem {
+                        name: e.name.clone(),
+                        size: e.size,
+                        source: PreviewSource::Local(e.path.clone()),
+                    };
+                    (i, item)
+                });
+            preview_list(images, index)
+        };
+        self.open_preview(items, pos);
+    }
+
+    fn open_preview(&self, items: Vec<PreviewItem>, pos: usize) {
+        if items.is_empty() {
+            return;
         }
-        let generation = {
+        {
             let mut st = self.state.borrow_mut();
+            st.preview_items = items;
+            st.preview_pos = pos;
+        }
+        self.show_preview();
+    }
+
+    /// Previous (-1) or next (1) image of the folder.
+    fn preview_step(&self, delta: i32) {
+        {
+            let mut st = self.state.borrow_mut();
+            let next = st.preview_pos as i64 + i64::from(delta);
+            if next < 0 || next >= st.preview_items.len() as i64 {
+                return;
+            }
+            st.preview_pos = next as usize;
+        }
+        self.show_preview();
+    }
+
+    /// Opens the preview overlay on the current item and loads the image in
+    /// the background.
+    fn show_preview(&self) {
+        let (item, pos, count, generation) = {
+            let mut st = self.state.borrow_mut();
+            let Some(item) = st.preview_items.get(st.preview_pos).cloned() else {
+                return;
+            };
             st.preview_generation += 1;
-            st.preview_generation
+            (
+                item,
+                st.preview_pos,
+                st.preview_items.len(),
+                st.preview_generation,
+            )
+        };
+        let PreviewItem { name, size, source } = item;
+        // "3 of 12 · " when there is more than one image.
+        let place = if count > 1 {
+            format!("{} of {count} · ", pos + 1)
+        } else {
+            String::new()
         };
         let ui = self.ui();
-        ui.set_preview_title(name.into());
-        ui.set_preview_info(SharedString::new());
-        ui.set_preview_message("Loading…".into());
+        ui.set_preview_title(name.as_str().into());
+        ui.set_preview_info(format!("{place}{}", format_size(size)).into());
         ui.set_preview_image(slint::Image::default());
+        ui.set_preview_has_prev(pos > 0);
+        ui.set_preview_has_next(pos + 1 < count);
         ui.set_preview_open(true);
+        if size > MAX_PREVIEW_BYTES {
+            ui.set_preview_message("Too large to preview.".into());
+            return;
+        }
+        ui.set_preview_message("Loading…".into());
         self.rt.spawn(async move {
-            let result = load_preview(source).await;
+            let result = load_preview(&name, source).await;
             on_ui(move |app| {
                 let ui = app.ui();
                 // Closed, or replaced by a newer preview.
                 if app.state.borrow().preview_generation != generation || !ui.get_preview_open() {
                     return;
                 }
-                match result {
-                    Ok((pixels, width, height)) => {
-                        ui.set_preview_image(slint::Image::from_rgba8(pixels));
+                let image = result.and_then(|decoded| match decoded {
+                    Decoded::Pixels(pixels, w, h) => Ok((slint::Image::from_rgba8(pixels), w, h)),
+                    Decoded::Svg(bytes) => slint::Image::load_from_svg_data(&bytes)
+                        .map(|img| {
+                            let s = img.size();
+                            (img, s.width, s.height)
+                        })
+                        .map_err(|_| anyhow::anyhow!("not a valid SVG drawing")),
+                });
+                match image {
+                    Ok((image, width, height)) => {
+                        ui.set_preview_image(image);
                         ui.set_preview_info(
-                            format!("{width} × {height} · {}", format_size(size)).into(),
+                            format!("{place}{width} × {height} · {}", format_size(size)).into(),
                         );
                         ui.set_preview_message(SharedString::new());
                     }
@@ -1497,23 +1616,28 @@ impl App {
 
     /// Opens a text file in the editor. Anything else is refused with a
     /// message in the status bar.
+    /// A file larger than [`editor::MAX_BYTES`] opens read only, showing
+    /// the whole lines of its start.
     fn open_editor(&self, name: String, size: u64, source: PreviewSource) {
-        if size > editor::MAX_BYTES {
-            return self.notify(format!(
-                "{name} is larger than 2 MB and cannot be opened in the editor."
-            ));
-        }
+        let partial = size > editor::MAX_BYTES;
         self.notify(format!("Opening {name}…"));
         self.rt.spawn(async move {
-            let bytes = read_source(&source).await;
-            let read_only = match &source {
-                // Opening for writing changes nothing and answers the question.
-                PreviewSource::Local(path) => {
-                    std::fs::OpenOptions::new().write(true).open(path).is_err()
-                }
-                // ponytail: a server only says so when the save fails.
-                PreviewSource::Remote { .. } => false,
+            let bytes = if partial {
+                read_source_head(&source, editor::MAX_BYTES)
+                    .await
+                    .map(editor::whole_lines)
+            } else {
+                read_source(&source).await
             };
+            let read_only = partial
+                || match &source {
+                    // Opening for writing changes nothing and answers the question.
+                    PreviewSource::Local(path) => {
+                        std::fs::OpenOptions::new().write(true).open(path).is_err()
+                    }
+                    // ponytail: a server only says so when the save fails.
+                    PreviewSource::Remote { .. } => false,
+                };
             on_ui(move |app| {
                 let bytes = match bytes {
                     Ok(bytes) => bytes,
@@ -1539,7 +1663,18 @@ impl App {
                 ui.set_editor_lines(editor::line_numbers(lines).into());
                 ui.set_editor_dirty(false);
                 ui.set_editor_read_only(read_only);
-                ui.set_editor_message(if read_only { "Read only" } else { "" }.into());
+                let message = if partial {
+                    format!(
+                        "Read only · first {} of {} shown",
+                        format_size(bytes.len() as u64),
+                        format_size(size)
+                    )
+                } else if read_only {
+                    "Read only".to_string()
+                } else {
+                    String::new()
+                };
+                ui.set_editor_message(message.into());
                 app.state.borrow_mut().editor = Some(Editor {
                     name: name.clone(),
                     source,
@@ -1671,14 +1806,14 @@ impl App {
                     .map(|b| (t.client.clone(), b.clone(), entry.clone()));
                 drop(st);
                 if let Some((client, bucket, entry)) = target {
-                    let source = PreviewSource::Remote {
-                        client,
-                        bucket,
-                        key: entry.key,
-                    };
                     if is_image(&entry.name) {
-                        self.preview(entry.name, entry.size, source);
+                        self.preview_remote(index);
                     } else {
+                        let source = PreviewSource::Remote {
+                            client,
+                            bucket,
+                            key: entry.key,
+                        };
                         self.open_editor(entry.name, entry.size, source);
                     }
                 }
@@ -1871,6 +2006,7 @@ impl App {
                 name: e.name.as_str().into(),
                 is_dir: e.is_dir,
                 is_image: !e.is_dir && is_image(&e.name),
+                is_svg: !e.is_dir && is_svg(&e.name),
                 is_hidden: is_hidden(&e.name),
                 size: if e.is_dir {
                     SharedString::new()
@@ -2041,8 +2177,43 @@ impl App {
         if entry.is_dir {
             self.local_open_dir(entry.path);
         } else if is_image(&entry.name) {
-            self.preview(entry.name, entry.size, PreviewSource::Local(entry.path));
+            self.preview_local(index);
         } else {
+            self.open_editor(entry.name, entry.size, PreviewSource::Local(entry.path));
+        }
+    }
+
+    /// "Edit as Text" on a server file.
+    fn row_edit(&self, row: usize) {
+        let Some(index) = self.entry_index(row) else {
+            return;
+        };
+        let target = {
+            let st = self.state.borrow();
+            let Some(t) = st.active_tab() else { return };
+            match (&t.bucket, t.entries.get(index)) {
+                (Some(bucket), Some(e)) if !e.is_dir => Some((
+                    e.name.clone(),
+                    e.size,
+                    PreviewSource::Remote {
+                        client: t.client.clone(),
+                        bucket: bucket.clone(),
+                        key: e.key.clone(),
+                    },
+                )),
+                _ => None,
+            }
+        };
+        if let Some((name, size, source)) = target {
+            self.open_editor(name, size, source);
+        }
+    }
+
+    fn local_row_edit(&self, index: usize) {
+        let Some(entry) = self.state.borrow().local_entries.get(index).cloned() else {
+            return;
+        };
+        if !entry.is_dir {
             self.open_editor(entry.name, entry.size, PreviewSource::Local(entry.path));
         }
     }
@@ -2740,6 +2911,7 @@ fn file_row(e: &Entry, in_bucket: bool, selected: bool) -> FileEntry {
         name: e.name.as_str().into(),
         is_dir: e.is_dir,
         is_image: !e.is_dir && in_bucket && is_image(&e.name),
+        is_svg: !e.is_dir && in_bucket && is_svg(&e.name),
         is_hidden: is_hidden(&e.name),
         size: if e.is_dir {
             SharedString::new()
@@ -2997,6 +3169,27 @@ async fn read_source(source: &PreviewSource) -> Result<Vec<u8>> {
     })
 }
 
+/// At most the first `limit` bytes of the file.
+async fn read_source_head(source: &PreviewSource, limit: u64) -> Result<Vec<u8>> {
+    Ok(match source {
+        PreviewSource::Remote {
+            client,
+            bucket,
+            key,
+        } => client.get_head(bucket, key, limit).await?,
+        PreviewSource::Local(path) => {
+            use tokio::io::AsyncReadExt;
+            let mut out = Vec::new();
+            tokio::fs::File::open(path)
+                .await?
+                .take(limit)
+                .read_to_end(&mut out)
+                .await?;
+            out
+        }
+    })
+}
+
 /// Overwrites the file with `bytes`.
 async fn write_source(source: &PreviewSource, bytes: &[u8]) -> Result<()> {
     match source {
@@ -3015,10 +3208,11 @@ async fn write_source(source: &PreviewSource, bytes: &[u8]) -> Result<()> {
     }
 }
 
-async fn load_preview(
-    source: PreviewSource,
-) -> Result<(slint::SharedPixelBuffer<slint::Rgba8Pixel>, u32, u32)> {
+async fn load_preview(name: &str, source: PreviewSource) -> Result<Decoded> {
     let bytes = read_source(&source).await?;
+    if is_svg(name) {
+        return Ok(Decoded::Svg(bytes));
+    }
     tokio::task::spawn_blocking(move || {
         let img = image::load_from_memory(&bytes)?;
         let (width, height) = (img.width(), img.height());
@@ -3033,9 +3227,26 @@ async fn load_preview(
             rgba.width(),
             rgba.height(),
         );
-        Ok((pixels, width, height))
+        Ok(Decoded::Pixels(pixels, width, height))
     })
     .await?
+}
+
+/// The images of a list, each with its index in the list, collected for the
+/// preview, and the position of the one at `index` among them.
+fn preview_list(
+    images: impl Iterator<Item = (usize, PreviewItem)>,
+    index: usize,
+) -> (Vec<PreviewItem>, usize) {
+    let mut items = Vec::new();
+    let mut pos = 0;
+    for (i, item) in images {
+        if i == index {
+            pos = items.len();
+        }
+        items.push(item);
+    }
+    (items, pos)
 }
 
 fn main() -> Result<()> {
@@ -3138,6 +3349,8 @@ fn main() -> Result<()> {
     ui.on_delete_selected(|| with_app(|a| a.ask_delete_selected()));
     ui.on_row_clicked(|i, toggle| with_app(|a| a.row_clicked(i as usize, toggle)));
     ui.on_row_activated(|i| with_app(|a| a.row_activated(i as usize)));
+    ui.on_row_edit(|i| with_app(|a| a.row_edit(i as usize)));
+    ui.on_preview_step(|delta| with_app(|a| a.preview_step(delta)));
     ui.on_copy_path(|as_uri| with_app(|a| a.copy_path(as_uri)));
     ui.on_row_context(|i| with_app(|a| a.row_context(i as usize)));
     ui.on_local_up(|| with_app(|a| a.local_up()));
@@ -3146,6 +3359,7 @@ fn main() -> Result<()> {
     ui.on_local_row_clicked(|i, toggle| with_app(|a| a.local_row_clicked(i as usize, toggle)));
     ui.on_local_row_context(|i| with_app(|a| a.local_row_context(i as usize)));
     ui.on_local_row_activated(|i| with_app(|a| a.local_row_activated(i as usize)));
+    ui.on_local_row_edit(|i| with_app(|a| a.local_row_edit(i as usize)));
     ui.on_drag_started(|from_local| with_app(|a| a.drag_started(from_local)));
     ui.on_dropped(|from_local| with_app(|a| a.dropped(from_local)));
     ui.on_conflict_choice(|choice| with_app(|a| a.conflict_choice(choice)));
@@ -3269,6 +3483,44 @@ mod tests {
             "{}",
             plan.conflict_text()
         );
+    }
+
+    #[test]
+    fn preview_steps_through_the_images_of_a_list() {
+        let item = |name: &str| PreviewItem {
+            name: name.into(),
+            size: 1,
+            source: PreviewSource::Local(PathBuf::from(name)),
+        };
+        // Rows 0 and 2 are not images and were filtered out by the caller.
+        let images = [(1, item("a.png")), (3, item("b.svg")), (4, item("c.jpg"))];
+        let (items, pos) = preview_list(images.into_iter(), 3);
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["a.png", "b.svg", "c.jpg"]);
+        assert_eq!(pos, 1);
+    }
+
+    #[tokio::test]
+    async fn large_text_opens_with_its_first_whole_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.log");
+        // 3 MB of 100-byte lines.
+        let line = format!("{}\n", "x".repeat(99));
+        std::fs::write(&path, line.repeat(30_000)).unwrap();
+        let head = read_source_head(&PreviewSource::Local(path), editor::MAX_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(head.len() as u64, editor::MAX_BYTES);
+        let head = editor::whole_lines(head);
+        assert_eq!(head.len() % 100, 0);
+        assert!(editor::decode("big.log", head).is_ok());
+    }
+
+    #[test]
+    fn svg_drawings_load() {
+        let img = slint::Image::load_from_svg_data(include_bytes!("../ui/icons/eye.svg")).unwrap();
+        assert_eq!((img.size().width, img.size().height), (24, 24));
+        assert!(slint::Image::load_from_svg_data(b"not svg").is_err());
     }
 
     #[test]

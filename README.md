@@ -19,10 +19,13 @@ through jump hosts, and for FTP and FTPS servers, written in Rust with a
   there.
 - Upload files, with multipart upload for files larger than 32 MiB.
 - Download files and whole folders.
-- Image preview: double-click a PNG, JPEG, GIF, BMP, WebP or ICO file.
+- Image preview: double-click a PNG, JPEG, GIF, BMP, WebP, ICO or SVG file.
+  Previous / Next (or the arrow keys) step through the folder's images.
 - Text editor: double-click a text file, on the server or in the local pane,
   to edit it in a pop-up with line numbers. Ctrl+S saves, Ctrl+F finds text (F3 next, Shift+F3
-  previous), Esc closes.
+  previous), Esc closes. Files over 2 MB open read only, showing their first
+  2 MB; only that part is downloaded. SVG files open as text with "Edit as
+  Text" in the right-click menu.
 - Right-click menu on the file list: open, preview, download, copy the path or
   the `s3://` URI to the clipboard.
 - Copy, cut and paste files and folders (Ctrl+C, Ctrl+X, Ctrl+V, the

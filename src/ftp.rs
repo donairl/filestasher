@@ -269,6 +269,35 @@ impl Conn {
         Ok(data)
     }
 
+    /// Reads at most the first `limit` bytes of a file. A longer file's
+    /// download is stopped with ABOR.
+    pub async fn get_head(&self, key: &str, limit: u64) -> Result<Vec<u8>> {
+        let path = abs(key);
+        let mut ftp = self.lock(&self.browse).await?;
+        let mut src = ftp
+            .retr_as_stream(&path)
+            .await
+            .with_context(|| format!("download {path}"))?;
+        let mut out = Vec::new();
+        (&mut src)
+            .take(limit)
+            .read_to_end(&mut out)
+            .await
+            .with_context(|| format!("download {path}"))?;
+        // One more byte tells whether the file goes on past the limit.
+        let mut probe = [0u8; 1];
+        if src.read(&mut probe).await? == 0 {
+            src.finish().await?;
+            return Ok(out);
+        }
+        if ftp.abort(src).await.is_err() {
+            // The replies may be out of step now: start over next time.
+            drop(ftp);
+            *self.browse.lock().await = None;
+        }
+        Ok(out)
+    }
+
     pub async fn download_file(
         &self,
         key: &str,

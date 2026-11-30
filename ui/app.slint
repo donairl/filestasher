@@ -22,6 +22,7 @@ export struct FileEntry {
     name: string,
     is-dir: bool,
     is-image: bool,
+    is-svg: bool,
     is-hidden: bool,
     size: string,
     modified: string,
@@ -247,6 +248,8 @@ export component MainWindow inherits Window {
     // The pane that was clicked last gets the keyboard shortcuts.
     property <bool> keys-local;
     callback row-activated(int);
+    // Opens a file in the text editor even when it is an image (SVG).
+    callback row-edit(int);
     callback row-context(int);
     // Copies the paths of the selected rows; true = as s3:// URIs.
     callback copy-path(bool);
@@ -278,6 +281,7 @@ export component MainWindow inherits Window {
     callback local-row-range(int);
     callback local-row-context(int);
     callback local-row-activated(int);
+    callback local-row-edit(int);
     callback local-ask-rename();
     callback local-delete-selected();
     in property <int> local-sort-column: 2;
@@ -377,6 +381,10 @@ export component MainWindow inherits Window {
     in property <string> preview-info;
     in property <string> preview-message;
     in property <image> preview-image;
+    // Other images of the same folder to step to.
+    in property <bool> preview-has-prev;
+    in property <bool> preview-has-next;
+    callback preview-step(int);
 
     // Overwrite question: 0 overwrite, 1 skip existing, 2 cancel,
     // 3 skip unchanged (same size, not older)
@@ -453,6 +461,14 @@ export component MainWindow inherits Window {
         key-pressed(ev) => {
             if (root.preview-open && ev.text == Key.Escape) {
                 root.preview-open = false;
+                return accept;
+            }
+            if (root.preview-open && ev.text == Key.LeftArrow) {
+                root.preview-step(-1);
+                return accept;
+            }
+            if (root.preview-open && ev.text == Key.RightArrow) {
+                root.preview-step(1);
                 return accept;
             }
             if (root.editor-open || root.server-dialog-open || root.newfolder-open || root.conflict-open || root.confirm-open || root.preview-open || root.prompt-open) {
@@ -893,6 +909,12 @@ IconButton {
                                     root.row-activated(i);
                                 }
                             }
+                            if entry.is-svg: MenuItem {
+                                title: "Edit as Text";
+                                activated => {
+                                    root.row-edit(i);
+                                }
+                            }
                             MenuItem {
                                 title: "Copy Path";
                                 activated => {
@@ -1273,6 +1295,12 @@ IconButton {
                                         root.local-row-activated(i);
                                     }
                                 }
+                                if entry.is-svg: MenuItem {
+                                    title: "Edit as Text";
+                                    activated => {
+                                        root.local-row-edit(i);
+                                    }
+                                }
                                 MenuItem {
                                     title: "Upload";
                                     enabled: root.in-bucket;
@@ -1436,6 +1464,24 @@ IconButton {
                     text: root.preview-info;
                     color: #cccccc;
                     vertical-alignment: center;
+                }
+
+                if root.preview-has-prev || root.preview-has-next: Button {
+                    text: "‹ Previous";
+                    enabled: root.preview-has-prev;
+                    clicked => {
+                        root.preview-step(-1);
+                        keys.focus();
+                    }
+                }
+
+                if root.preview-has-prev || root.preview-has-next: Button {
+                    text: "Next ›";
+                    enabled: root.preview-has-next;
+                    clicked => {
+                        root.preview-step(1);
+                        keys.focus();
+                    }
                 }
 
                 Button {

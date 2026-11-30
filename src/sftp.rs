@@ -18,7 +18,7 @@ use russh::keys::{
 use russh_sftp::client::SftpSession;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::StatusCode;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::config::ServerProfile;
 use crate::remote::{abs, ancestors, pump, save_to};
@@ -538,6 +538,23 @@ impl Conn {
         sftp.read(path.as_str())
             .await
             .with_context(|| format!("download {path}"))
+    }
+
+    /// Reads at most the first `limit` bytes of a file.
+    pub async fn get_head(&self, key: &str, limit: u64) -> Result<Vec<u8>> {
+        let path = abs(key);
+        let file = self
+            .sftp()
+            .await?
+            .open(path.as_str())
+            .await
+            .with_context(|| format!("download {path}"))?;
+        let mut out = Vec::new();
+        tokio::io::AsyncReadExt::take(file, limit)
+            .read_to_end(&mut out)
+            .await
+            .with_context(|| format!("download {path}"))?;
+        Ok(out)
     }
 
     pub async fn download_file(

@@ -239,6 +239,35 @@ pub async fn stat(client: &Client, bucket: &str, key: &str) -> Result<Option<Sta
     }
 }
 
+/// Reads at most the first `limit` bytes of an object.
+pub async fn get_head(client: &Client, bucket: &str, key: &str, limit: u64) -> Result<Vec<u8>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let resp = client
+        .get_object()
+        .bucket(bucket)
+        .key(key)
+        .range(format!("bytes=0-{}", limit - 1))
+        .send()
+        .await
+        .map_err(|e| sdk_err(&format!("download {key}"), e))?;
+    // A server that ignores the range sends the whole object: stop reading
+    // at the limit anyway.
+    let mut out = Vec::new();
+    let mut body = resp.body;
+    while (out.len() as u64) < limit
+        && let Some(chunk) = body
+            .try_next()
+            .await
+            .with_context(|| format!("download {key}"))?
+    {
+        out.extend_from_slice(&chunk);
+    }
+    out.truncate(limit as usize);
+    Ok(out)
+}
+
 /// Reads a whole object into memory.
 pub async fn get_bytes(client: &Client, bucket: &str, key: &str) -> Result<Vec<u8>> {
     let resp = client

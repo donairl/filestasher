@@ -110,6 +110,15 @@ impl Remote {
         }
     }
 
+    /// Reads at most the first `limit` bytes of a file.
+    pub async fn get_head(&self, bucket: &str, key: &str, limit: u64) -> Result<Vec<u8>> {
+        match self {
+            Remote::S3(c) => s3::get_head(c, bucket, key, limit).await,
+            Remote::Sftp(c) => c.get_head(key, limit).await,
+            Remote::Ftp(c) => c.get_head(key, limit).await,
+        }
+    }
+
     pub async fn get_bytes(&self, bucket: &str, key: &str) -> Result<Vec<u8>> {
         match self {
             Remote::S3(c) => s3::get_bytes(c, bucket, key).await,

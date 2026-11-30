@@ -87,7 +87,7 @@ Tandai `[x]` saat selesai. Prioritas 1 selesai di cabang `feat/priority-1`.
   0.4.0 selalu menampilkan dotfile dengan warna redup. Tambah toggle (Ctrl+H)
   dan simpan pilihannya.
 
-- [ ] **Pratinjau lebih banyak tipe** (S)
+- [x] **Pratinjau lebih banyak tipe** (S)
   Tampilan baca-saja untuk teks di atas 2 MB (potongan awal), dan SVG. Tombol
   berikutnya/sebelumnya di pratinjau gambar.
 
