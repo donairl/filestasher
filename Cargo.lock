@@ -2073,6 +2073,7 @@ dependencies = [
  "rfd",
  "russh",
  "russh-sftp",
+ "rustls-native-certs",
  "serde",
  "slint",
  "slint-build",
@@ -5613,6 +5614,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "aws-lc-rs",
+ "log",
  "once_cell",
  "rustls-pki-types",
  "rustls-webpki 0.103.17",
@@ -6405,8 +6407,10 @@ dependencies = [
  "lazy-regex",
  "log",
  "pin-project",
+ "rustls-pki-types",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls 0.26.6",
 ]
 
 [[package]]

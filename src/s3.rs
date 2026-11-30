@@ -10,8 +10,12 @@ use aws_sdk_s3::config::{
     BehaviorVersion, Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation,
 };
 use aws_sdk_s3::error::{DisplayErrorContext, ProvideErrorMetadata, SdkError};
+use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::primitives::{ByteStream, Length};
-use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart, Delete, ObjectIdentifier};
+use aws_sdk_s3::types::{
+    BucketLocationConstraint, CompletedMultipartUpload, CompletedPart, CreateBucketConfiguration,
+    Delete, ObjectIdentifier,
+};
 use tokio::io::AsyncWriteExt;
 
 use crate::config::ServerProfile;
@@ -425,10 +429,30 @@ fn copy_source(bucket: &str, key: &str) -> String {
     out
 }
 
+/// Copies one object on the server, possibly into another bucket of the
+/// same account. Nothing passes through this computer.
+// ponytail: CopyObject stops at 5 GB; use multipart copy (UploadPartCopy)
+// when larger objects must be copied or renamed.
+pub async fn copy_object(
+    client: &Client,
+    from_bucket: &str,
+    from: &str,
+    to_bucket: &str,
+    to: &str,
+) -> Result<()> {
+    client
+        .copy_object()
+        .bucket(to_bucket)
+        .copy_source(copy_source(from_bucket, from))
+        .key(to)
+        .send()
+        .await
+        .map_err(|e| sdk_err(&format!("copy {from}"), e))?;
+    Ok(())
+}
+
 /// S3 has no rename: copies every object to its new key, then deletes the
 /// old ones. A key ending in `/` renames everything under that prefix.
-// ponytail: one request per object and CopyObject stops at 5 GB; use
-// multipart copy (UploadPartCopy) when larger objects must be renamed.
 pub async fn rename(client: &Client, bucket: &str, from: &str, to: &str) -> Result<()> {
     let keys: Vec<String> = if from.ends_with('/') {
         let all = list_all(client, bucket, from).await?;
@@ -437,16 +461,76 @@ pub async fn rename(client: &Client, bucket: &str, from: &str, to: &str) -> Resu
         vec![from.to_string()]
     };
     for key in &keys {
-        client
-            .copy_object()
-            .bucket(bucket)
-            .copy_source(copy_source(bucket, key))
-            .key(format!("{to}{}", &key[from.len()..]))
-            .send()
-            .await
-            .map_err(|e| sdk_err("rename", e))?;
+        let dest = format!("{to}{}", &key[from.len()..]);
+        copy_object(client, bucket, key, bucket, &dest).await?;
     }
     delete_keys(client, bucket, &keys).await
+}
+
+/// A link that downloads `key` without credentials until it expires. Made
+/// offline: signing needs no request to the server.
+pub async fn presign_get(
+    client: &Client,
+    bucket: &str,
+    key: &str,
+    expires: Duration,
+) -> Result<String> {
+    let config = PresigningConfig::expires_in(expires).context("bad expiry")?;
+    let req = client
+        .get_object()
+        .bucket(bucket)
+        .key(key)
+        .presigned(config)
+        .await
+        .map_err(|e| sdk_err(&format!("share {key}"), e))?;
+    Ok(req.uri().to_string())
+}
+
+/// Why `name` is not a valid bucket name, if it is not. The rules every S3
+/// server agrees on: 3 to 63 lowercase letters, digits, dots and hyphens,
+/// starting and ending with a letter or digit.
+pub fn bucket_name_error(name: &str) -> Option<&'static str> {
+    let alnum = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    if !(3..=63).contains(&name.len()) {
+        Some("A bucket name has 3 to 63 characters.")
+    } else if !name.chars().all(|c| alnum(c) || c == '.' || c == '-') {
+        Some("A bucket name has only lowercase letters, digits, dots and hyphens.")
+    } else if !name.starts_with(alnum) || !name.ends_with(alnum) {
+        Some("A bucket name starts and ends with a letter or digit.")
+    } else if name.contains("..") {
+        Some("A bucket name has no two dots in a row.")
+    } else {
+        None
+    }
+}
+
+pub async fn create_bucket(client: &Client, name: &str) -> Result<()> {
+    let region = client.config().region().map(|r| r.to_string());
+    let mut req = client.create_bucket().bucket(name);
+    // AWS wants the region named, except its default one; "auto" is
+    // Cloudflare R2's way of saying none.
+    if let Some(region) = region.filter(|r| r != "us-east-1" && r != "auto") {
+        req = req.create_bucket_configuration(
+            CreateBucketConfiguration::builder()
+                .location_constraint(BucketLocationConstraint::from(region.as_str()))
+                .build(),
+        );
+    }
+    req.send()
+        .await
+        .map_err(|e| sdk_err(&format!("create bucket {name}"), e))?;
+    Ok(())
+}
+
+/// Deletes an empty bucket; S3 refuses one that still holds objects.
+pub async fn delete_bucket(client: &Client, name: &str) -> Result<()> {
+    client
+        .delete_bucket()
+        .bucket(name)
+        .send()
+        .await
+        .map_err(|e| sdk_err(&format!("delete bucket {name}"), e))?;
+    Ok(())
 }
 
 /// `key` must end in `/`.
@@ -460,4 +544,43 @@ pub async fn create_folder(client: &Client, bucket: &str, key: &str) -> Result<(
         .await
         .map_err(|e| sdk_err("create folder", e))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bucket_names() {
+        assert_eq!(bucket_name_error("my-bucket.2"), None);
+        assert_eq!(bucket_name_error("abc"), None);
+        assert!(bucket_name_error("ab").is_some());
+        assert!(bucket_name_error(&"a".repeat(64)).is_some());
+        assert!(bucket_name_error("My-Bucket").is_some());
+        assert!(bucket_name_error("my_bucket").is_some());
+        assert!(bucket_name_error("-bucket").is_some());
+        assert!(bucket_name_error("bucket.").is_some());
+        assert!(bucket_name_error("a..b").is_some());
+    }
+
+    #[tokio::test]
+    async fn presigned_links() {
+        let client = build_client(&ServerProfile {
+            endpoint: "http://localhost:9000".into(),
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            path_style: true,
+            ..Default::default()
+        });
+        let url = presign_get(&client, "data", "a b/c.txt", Duration::from_secs(3600))
+            .await
+            .unwrap();
+        assert!(
+            url.starts_with("http://localhost:9000/data/a%20b/c.txt?"),
+            "{url}"
+        );
+        assert!(url.contains("X-Amz-Expires=3600"), "{url}");
+        assert!(url.contains("X-Amz-Signature="), "{url}");
+        assert!(!url.contains("sk"), "{url}");
+    }
 }

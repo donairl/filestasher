@@ -6,6 +6,7 @@
 // Release builds on Windows must not open a console window next to the app.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod clip;
 mod config;
 mod editor;
 mod ftp;
@@ -286,6 +287,35 @@ enum Pending {
         bucket: String,
         items: Vec<Entry>,
     },
+    DeleteBucket {
+        tab_id: u64,
+        name: String,
+    },
+    /// Files and folders of the local pane.
+    DeleteLocal(Vec<PathBuf>),
+}
+
+/// What the name dialog asks for. The numbers are the UI's `name-mode`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NameMode {
+    NewFolder = 0,
+    Rename = 1,
+    NewBucket = 2,
+    LocalNewFolder = 3,
+    LocalRename = 4,
+}
+
+impl NameMode {
+    fn from_index(index: i32) -> Option<NameMode> {
+        Some(match index {
+            0 => NameMode::NewFolder,
+            1 => NameMode::Rename,
+            2 => NameMode::NewBucket,
+            3 => NameMode::LocalNewFolder,
+            4 => NameMode::LocalRename,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -323,6 +353,10 @@ struct State {
     anchor: usize,
     local_anchor: usize,
     editor: Option<Editor>,
+    /// Files and folders put aside with Copy or Cut.
+    clip: Option<clip::Clip>,
+    /// Waits for the answers of the keyboard-interactive login dialog.
+    prompt_answer: Option<tokio::sync::oneshot::Sender<Vec<String>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -560,6 +594,7 @@ impl App {
                 endpoint: match s.protocol {
                     Protocol::Sftp => format!("sftp://{}", s.host).into(),
                     Protocol::Ftp => format!("ftp://{}", s.host).into(),
+                    Protocol::Ftps => format!("ftps://{}", s.host).into(),
                     Protocol::S3 if s.endpoint.is_empty() => format!("AWS {}", s.region).into(),
                     Protocol::S3 => s.endpoint.as_str().into(),
                 },
@@ -587,6 +622,8 @@ impl App {
                 ui.set_status(t.status.as_str().into());
                 ui.set_busy(t.busy);
                 ui.set_in_bucket(t.bucket.is_some());
+                ui.set_is_s3(matches!(t.client, Remote::S3(_)));
+                ui.set_can_paste(st.clip.is_some() && t.bucket.is_some());
                 ui.set_can_go_up(t.can_go_up());
                 ui.set_has_more(t.next_token.is_some());
                 ui.set_search_text(t.filter.as_str().into());
@@ -601,6 +638,8 @@ impl App {
                 ui.set_status(st.global_status.as_str().into());
                 ui.set_busy(false);
                 ui.set_in_bucket(false);
+                ui.set_is_s3(false);
+                ui.set_can_paste(false);
                 ui.set_can_go_up(false);
                 ui.set_has_more(false);
                 ui.set_search_text(SharedString::new());
@@ -804,7 +843,7 @@ impl App {
         let default_port = match p.protocol {
             Protocol::S3 => 0,
             Protocol::Sftp => 22,
-            Protocol::Ftp => 21,
+            Protocol::Ftp | Protocol::Ftps => 21,
         };
         if p.protocol != Protocol::S3 {
             if p.host.is_empty() {
@@ -818,7 +857,7 @@ impl App {
             let hosts = jumps.split(',').filter(|j| !j.trim().is_empty());
             for spec in hosts.chain([p.host.as_str()]) {
                 // FTP without a user logs in as anonymous.
-                if p.protocol == Protocol::Ftp && !spec.contains('@') {
+                if p.protocol.is_ftp() && !spec.contains('@') {
                     continue;
                 }
                 sftp::parse_host(spec, default_port).map_err(|e| format!("{e:#}."))?;
@@ -1766,6 +1805,12 @@ impl App {
 
     /// Reads the local pane's folder in the background.
     fn local_load(&self) {
+        self.local_load_with_status(None);
+    }
+
+    /// Like [`App::local_load`]; `status` replaces the item count, to keep
+    /// the result of the operation that caused the reload.
+    fn local_load_with_status(&self, status: Option<String>) {
         let (dir, generation) = {
             let mut st = self.state.borrow_mut();
             st.local_generation += 1;
@@ -1781,7 +1826,8 @@ impl App {
                     }
                     match result {
                         Ok(entries) => {
-                            st.local_status = format!("{} item(s)", entries.len());
+                            st.local_status =
+                                status.unwrap_or_else(|| format!("{} item(s)", entries.len()));
                             st.local_selected = vec![false; entries.len()];
                             st.local_entries = entries;
                             let st = &mut *st;
@@ -1984,10 +2030,26 @@ impl App {
         let Some(entry) = self.rename_target() else {
             return self.notify("Select one item to rename.".into());
         };
+        self.open_name_dialog(NameMode::Rename, &entry.name);
+    }
+
+    fn open_name_dialog(&self, mode: NameMode, name: &str) {
         let ui = self.ui();
-        ui.set_newfolder_name(entry.name.into());
-        ui.set_renaming(true);
+        ui.set_newfolder_name(name.into());
+        ui.set_name_mode(mode as i32);
         ui.set_newfolder_open(true);
+    }
+
+    /// The name dialog was confirmed.
+    fn name_entered(&self, mode: i32, name: &str) {
+        match NameMode::from_index(mode) {
+            Some(NameMode::NewFolder) => self.create_folder(name),
+            Some(NameMode::Rename) => self.rename(name),
+            Some(NameMode::NewBucket) => self.create_bucket(name),
+            Some(NameMode::LocalNewFolder) => self.local_create_folder(name),
+            Some(NameMode::LocalRename) => self.local_rename(name),
+            None => {}
+        }
     }
 
     fn rename(&self, name: &str) {
@@ -2016,6 +2078,14 @@ impl App {
     }
 
     fn ask_delete_selected(&self) {
+        let in_bucket_list = self
+            .state
+            .borrow()
+            .active_tab()
+            .is_some_and(|t| t.bucket.is_none() && matches!(t.client, Remote::S3(_)));
+        if in_bucket_list {
+            return self.ask_delete_bucket();
+        }
         let Some((tab_id, client, bucket, prefix)) = self.active_target() else {
             return;
         };
@@ -2050,11 +2120,353 @@ impl App {
 
     /// Shows the confirm dialog. The question it answers is in `pending`.
     fn open_confirm(&self, title: &str, action: &str, text: String) {
+        self.open_confirm_typed(title, action, text, "");
+    }
+
+    /// Like [`App::open_confirm`], but the button works only once `expect`
+    /// is typed, when it is not empty.
+    fn open_confirm_typed(&self, title: &str, action: &str, text: String, expect: &str) {
         let ui = self.ui();
         ui.set_confirm_title(title.into());
         ui.set_confirm_action(action.into());
         ui.set_confirm_text(text.into());
+        ui.set_confirm_expect(expect.into());
+        ui.set_confirm_input(SharedString::new());
         ui.set_confirm_open(true);
+    }
+
+    // ---- Buckets ---------------------------------------------------------
+
+    fn create_bucket(&self, name: &str) {
+        let name = name.trim().to_string();
+        if let Some(msg) = s3::bucket_name_error(&name) {
+            return self.notify(msg.into());
+        }
+        let Some((tab_id, client)) = self.bucket_list_tab() else {
+            return;
+        };
+        self.set_status(tab_id, format!("Creating bucket {name}…"));
+        self.rt.spawn(async move {
+            let result = s3::create_bucket(&client, &name).await;
+            on_ui(move |app| match result {
+                Ok(()) => app.reload_bucket_list(tab_id),
+                Err(e) => app.set_status(tab_id, format!("Error: {e:#}")),
+            });
+        });
+    }
+
+    fn ask_delete_bucket(&self) {
+        let Some((tab_id, _)) = self.bucket_list_tab() else {
+            return;
+        };
+        let selected = self
+            .state
+            .borrow()
+            .active_tab()
+            .map(Tab::selected_entries)
+            .unwrap_or_default();
+        let name = match &selected[..] {
+            [one] => one.key.clone(),
+            _ => return self.notify("Select one bucket to delete.".into()),
+        };
+        self.state.borrow_mut().pending = Some(Pending::DeleteBucket {
+            tab_id,
+            name: name.clone(),
+        });
+        self.open_confirm_typed(
+            "Delete bucket",
+            "Delete",
+            format!(
+                "Delete the bucket \"{name}\"? Only an empty bucket can be deleted.\n\
+                 Type its name to confirm."
+            ),
+            &name,
+        );
+    }
+
+    /// The active tab when it shows the S3 bucket list: id and client.
+    fn bucket_list_tab(&self) -> Option<(u64, aws_sdk_s3::Client)> {
+        let st = self.state.borrow();
+        let t = st.active_tab().filter(|t| t.bucket.is_none())?;
+        match &t.client {
+            Remote::S3(c) => Some((t.id, c.clone())),
+            _ => None,
+        }
+    }
+
+    /// Reloads a tab if it still shows the bucket list.
+    fn reload_bucket_list(&self, tab_id: u64) {
+        let at_list = self
+            .state
+            .borrow_mut()
+            .tab_mut(tab_id)
+            .is_some_and(|t| t.bucket.is_none());
+        if at_list {
+            self.load(tab_id);
+        }
+    }
+
+    // ---- Share links, copy and move ---------------------------------------
+
+    /// Copies presigned download links to the selected files, one per line.
+    fn share_link(&self, seconds: u64) {
+        let Some((tab_id, client, bucket, _)) = self.active_target() else {
+            return;
+        };
+        let Remote::S3(c) = client else {
+            return self.notify("Share links exist only on S3.".into());
+        };
+        let keys: Vec<String> = self
+            .state
+            .borrow()
+            .active_tab()
+            .map(Tab::selected_entries)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| !e.is_dir)
+            .map(|e| e.key)
+            .collect();
+        if keys.is_empty() {
+            return self.notify("Select files to share; folders have no link.".into());
+        }
+        let expires = Duration::from_secs(seconds);
+        self.rt.spawn(async move {
+            let mut links = Vec::new();
+            for key in &keys {
+                match s3::presign_get(&c, &bucket, key, expires).await {
+                    Ok(url) => links.push(url),
+                    Err(e) => {
+                        let msg = format!("Error: {e:#}");
+                        return on_ui(move |app| app.set_status(tab_id, msg));
+                    }
+                }
+            }
+            on_ui(move |app| {
+                app.ui().invoke_copy_to_clipboard(links.join("\n").into());
+                app.set_status(
+                    tab_id,
+                    format!(
+                        "Copied {} share link(s), valid for {}. Anyone with a link can download the file.",
+                        links.len(),
+                        expiry_text(seconds)
+                    ),
+                );
+            });
+        });
+    }
+
+    /// Ctrl+C / Ctrl+X: remembers the selection for a later paste.
+    fn clip_copy(&self, cut: bool) {
+        let msg = {
+            let mut st = self.state.borrow_mut();
+            let Some(t) = st.active_tab() else { return };
+            let Some(bucket) = t.bucket.clone() else {
+                return;
+            };
+            let items = t.selected_entries();
+            if items.is_empty() {
+                drop(st);
+                return self.notify("Select files or folders first.".into());
+            }
+            let msg = format!(
+                "{} {} item(s). Open the destination folder and paste.",
+                if cut { "Cut" } else { "Copied" },
+                items.len()
+            );
+            st.clip = Some(clip::Clip {
+                tab_id: t.id,
+                client: t.client.clone(),
+                bucket,
+                items,
+                cut,
+            });
+            msg
+        };
+        self.notify(msg);
+    }
+
+    /// Ctrl+V: copies or moves the clipboard into the active folder.
+    fn paste(&self) {
+        let Some(clip) = self.state.borrow().clip.clone() else {
+            return;
+        };
+        let Some((tab_id, client, bucket, prefix)) = self.active_target() else {
+            return self.notify("Open a folder to paste into.".into());
+        };
+        let target = clip::Target {
+            tab_id,
+            client,
+            bucket,
+            prefix,
+        };
+        let verb = if clip.cut { "Moving" } else { "Copying" };
+        self.set_status(tab_id, format!("{verb} {} item(s)…", clip.items.len()));
+        self.rt.spawn(async move {
+            let result = async {
+                let plan = clip::plan(&clip, &target).await?;
+                let job = Job::start(plan.total());
+                let progress = |n| job.add(n);
+                let mut cancel = CANCEL.subscribe();
+                tokio::select! {
+                    r = clip::run(&plan, &clip, &target, &progress) => r.map(|()| plan.count()),
+                    _ = cancel.changed() => Err(anyhow::anyhow!("cancelled; what was copied so far stays")),
+                }
+            }
+            .await;
+            on_ui(move |app| {
+                let done = if clip.cut { "Moved" } else { "Copied" };
+                let msg = match &result {
+                    Ok(n) => format!("{done} {n} item(s)."),
+                    Err(e) => format!("Paste failed: {e:#}"),
+                };
+                // A cut is pasted once: the originals are gone afterwards.
+                if clip.cut && result.is_ok() {
+                    app.state.borrow_mut().clip = None;
+                }
+                app.set_status(target.tab_id, msg);
+                // A failed paste may still have changed both places.
+                app.reload_if_at(target.tab_id, &target.bucket, &target.prefix);
+                if clip.cut {
+                    for item in &clip.items {
+                        app.reload_if_at(clip.tab_id, &clip.bucket, &parent_prefix(&item.key));
+                    }
+                }
+            });
+        });
+    }
+
+    // ---- Local file operations -------------------------------------------
+
+    fn local_selected_entries(&self) -> Vec<LocalEntry> {
+        let st = self.state.borrow();
+        st.local_entries
+            .iter()
+            .zip(&st.local_selected)
+            .filter(|(_, sel)| **sel)
+            .map(|(e, _)| e.clone())
+            .collect()
+    }
+
+    /// Runs a local file operation in the background, then shows its result
+    /// and reloads the local pane.
+    fn local_op(&self, op: impl FnOnce() -> Result<String> + Send + 'static) {
+        self.rt.spawn_blocking(move || {
+            let result = op();
+            on_ui(move |app| {
+                let msg = match result {
+                    Ok(m) => m,
+                    Err(e) => format!("Error: {e:#}"),
+                };
+                app.local_load_with_status(Some(msg));
+            });
+        });
+    }
+
+    fn local_create_folder(&self, name: &str) {
+        let name = name.trim().to_string();
+        if let Err(msg) = check_local_name(&name) {
+            return self.local_message(msg);
+        }
+        let path = self.state.borrow().local_dir.join(&name);
+        self.local_op(move || {
+            std::fs::create_dir(&path)
+                .map_err(|e| anyhow::anyhow!("cannot create {}: {e}", path.display()))?;
+            Ok(format!("Created folder {name}."))
+        });
+    }
+
+    fn local_ask_rename(&self) {
+        match &self.local_selected_entries()[..] {
+            [one] => self.open_name_dialog(NameMode::LocalRename, &one.name),
+            _ => self.local_message("Select one item to rename."),
+        }
+    }
+
+    fn local_rename(&self, name: &str) {
+        let name = name.trim().to_string();
+        if let Err(msg) = check_local_name(&name) {
+            return self.local_message(msg);
+        }
+        let [entry] = &self.local_selected_entries()[..] else {
+            return;
+        };
+        if entry.name == name {
+            return;
+        }
+        let from = entry.path.clone();
+        self.local_op(move || {
+            let to = rename_local(&from, &name)?;
+            Ok(format!("Renamed to {}.", to.display()))
+        });
+    }
+
+    fn local_ask_delete(&self) {
+        let items = self.local_selected_entries();
+        if items.is_empty() {
+            return self.local_message("Select files or folders to delete first.");
+        }
+        let folders = items.iter().filter(|e| e.is_dir).count();
+        let dir = self.state.borrow().local_dir.display().to_string();
+        let mut text = format!(
+            "Delete {} item(s) from {dir} on this computer?",
+            items.len()
+        );
+        if folders > 0 {
+            text.push_str(&format!(
+                "\n{folders} folder(s) will be deleted with everything inside."
+            ));
+        }
+        text.push_str("\nThis cannot be undone; nothing goes to the trash.");
+        self.state.borrow_mut().pending = Some(Pending::DeleteLocal(
+            items.into_iter().map(|e| e.path).collect(),
+        ));
+        self.open_confirm("Confirm delete", "Delete", text);
+    }
+
+    /// Shows a message in the local pane's status line.
+    fn local_message(&self, msg: &str) {
+        self.state.borrow_mut().local_status = msg.to_string();
+        self.sync_local();
+    }
+
+    // ---- Keyboard-interactive login --------------------------------------
+
+    /// Shows the questions of an SSH login and keeps where the answers go.
+    fn open_prompts(
+        &self,
+        title: String,
+        text: String,
+        prompts: Vec<(String, bool)>,
+        answer: tokio::sync::oneshot::Sender<Vec<String>>,
+    ) {
+        // A dialog still open is replaced; its login counts as cancelled.
+        self.state.borrow_mut().prompt_answer = Some(answer);
+        let fields: Vec<PromptField> = prompts
+            .into_iter()
+            .map(|(label, echo)| PromptField {
+                label: label.trim().into(),
+                secret: !echo,
+                value: SharedString::new(),
+            })
+            .collect();
+        let ui = self.ui();
+        ui.set_prompt_title(title.into());
+        ui.set_prompt_text(text.trim().into());
+        ui.set_prompt_fields(ModelRc::new(VecModel::from(fields)));
+        ui.set_prompt_open(true);
+    }
+
+    fn prompt_answered(&self, ok: bool) {
+        let Some(answer) = self.state.borrow_mut().prompt_answer.take() else {
+            return;
+        };
+        if ok {
+            let fields = self.ui().get_prompt_fields();
+            let _ = answer.send(fields.iter().map(|f| f.value.to_string()).collect());
+        }
+        // Dropping `answer` without sending cancels the login.
+        self.ui()
+            .set_prompt_fields(ModelRc::new(VecModel::<PromptField>::default()));
     }
 
     /// Stops every running transfer.
@@ -2106,7 +2518,7 @@ impl App {
                 };
                 self.set_status(tab_id, "Deleting…".into());
                 self.rt.spawn(async move {
-                    let result = delete_items(&client, &bucket, &items).await;
+                    let result = client.delete_entries(&bucket, &items).await;
                     on_ui(move |app| {
                         app.set_status(
                             tab_id,
@@ -2120,8 +2532,84 @@ impl App {
                     });
                 });
             }
+            Some(Pending::DeleteBucket { tab_id, name }) => {
+                let client = {
+                    let mut st = self.state.borrow_mut();
+                    let Some(t) = st.tab_mut(tab_id) else { return };
+                    let Remote::S3(c) = &t.client else { return };
+                    c.clone()
+                };
+                self.set_status(tab_id, format!("Deleting bucket {name}…"));
+                self.rt.spawn(async move {
+                    let result = s3::delete_bucket(&client, &name).await;
+                    on_ui(move |app| match result {
+                        Ok(()) => {
+                            app.set_status(tab_id, format!("Deleted bucket {name}."));
+                            app.reload_bucket_list(tab_id);
+                        }
+                        Err(e) => app.set_status(tab_id, format!("Error: {e:#}")),
+                    });
+                });
+            }
+            Some(Pending::DeleteLocal(paths)) => self.local_op(move || {
+                let n = paths.len();
+                for path in &paths {
+                    delete_local(path)?;
+                }
+                Ok(format!("Deleted {n} item(s)."))
+            }),
         }
     }
+}
+
+/// "1 hour", "1 day", "7 days" and so on, for a share link's lifetime.
+fn expiry_text(seconds: u64) -> String {
+    let plural = |n: u64, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
+    match seconds {
+        s if s % 86400 == 0 => plural(s / 86400, "day"),
+        s if s % 3600 == 0 => plural(s / 3600, "hour"),
+        s => plural(s.div_ceil(60), "minute"),
+    }
+}
+
+/// A name for a new or renamed local file: one path component.
+fn check_local_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() || name == "." || name == ".." {
+        return Err("Name must not be empty.");
+    }
+    if name.contains('/') || (cfg!(windows) && name.contains('\\')) {
+        return Err("Name must not contain a path separator.");
+    }
+    Ok(())
+}
+
+/// Renames `from` within its folder. Refuses to replace anything.
+fn rename_local(from: &std::path::Path, name: &str) -> Result<PathBuf> {
+    let to = from.with_file_name(name);
+    // `exists` follows links; a dangling link still takes the name.
+    if std::fs::symlink_metadata(&to).is_ok() {
+        anyhow::bail!("{} already exists", to.display());
+    }
+    std::fs::rename(from, &to)
+        .map_err(|e| anyhow::anyhow!("cannot rename {}: {e}", from.display()))?;
+    Ok(to)
+}
+
+/// Deletes a local file or a whole folder. A link is removed itself, never
+/// what it points to.
+fn delete_local(path: &std::path::Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
+    let result = if meta.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        // On Windows a link to a folder is removed like a folder.
+        std::fs::remove_file(path).or_else(|e| match meta.is_symlink() {
+            true => std::fs::remove_dir(path),
+            false => Err(e),
+        })
+    };
+    result.map_err(|e| anyhow::anyhow!("cannot delete {}: {e}", path.display()))
 }
 
 /// Installed as [`sftp::CONFIRM_HOST`]: shows the question in the confirm
@@ -2134,6 +2622,18 @@ fn confirm_host(question: String) -> tokio::sync::oneshot::Receiver<bool> {
         app.state.borrow_mut().pending = Some(Pending::TrustHost(answer));
         app.open_confirm("Unknown SSH host", "Trust", question);
     });
+    asked
+}
+
+/// Installed as [`sftp::ASK_PROMPTS`]: shows the login questions. Called from
+/// the connecting task.
+fn ask_prompts(
+    title: String,
+    text: String,
+    prompts: Vec<(String, bool)>,
+) -> tokio::sync::oneshot::Receiver<Vec<String>> {
+    let (answer, asked) = tokio::sync::oneshot::channel();
+    on_ui(move |app| app.open_prompts(title, text, prompts, answer));
     asked
 }
 
@@ -2428,25 +2928,6 @@ async fn load_preview(
     .await?
 }
 
-async fn delete_items(client: &Remote, bucket: &str, items: &[Entry]) -> Result<usize> {
-    let mut keys = Vec::new();
-    for item in items {
-        if item.is_dir {
-            keys.extend(
-                client
-                    .list_all(bucket, &item.key)
-                    .await?
-                    .into_iter()
-                    .map(|(k, _)| k),
-            );
-        } else {
-            keys.push(item.key.clone());
-        }
-    }
-    client.delete_keys(bucket, &keys).await?;
-    Ok(keys.len())
-}
-
 fn main() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -2515,7 +2996,13 @@ fn main() -> Result<()> {
     ui.on_local_row_range(|i| with_app(|a| a.local_row_range(i as usize)));
     ui.on_activate_selected(|local| with_app(|a| a.activate_selected(local)));
     ui.on_ask_rename(|| with_app(|a| a.ask_rename()));
-    ui.on_rename(|name| with_app(|a| a.rename(&name)));
+    ui.on_name_entered(|mode, name| with_app(|a| a.name_entered(mode, &name)));
+    ui.on_share_link(|seconds| with_app(|a| a.share_link(seconds.max(1) as u64)));
+    ui.on_clip_copy(|cut| with_app(|a| a.clip_copy(cut)));
+    ui.on_paste(|| with_app(|a| a.paste()));
+    ui.on_local_ask_rename(|| with_app(|a| a.local_ask_rename()));
+    ui.on_local_delete_selected(|| with_app(|a| a.local_ask_delete()));
+    ui.on_prompt_answered(|ok| with_app(|a| a.prompt_answered(ok)));
     ui.on_delete_server(|i| with_app(|a| a.ask_delete_server(i as usize)));
     ui.on_save_server(|| with_app(|a| a.save_server()));
     ui.on_test_server(|| with_app(|a| a.test_server()));
@@ -2536,7 +3023,6 @@ fn main() -> Result<()> {
         })
     });
     ui.on_delete_selected(|| with_app(|a| a.ask_delete_selected()));
-    ui.on_create_folder(|name| with_app(|a| a.create_folder(&name)));
     ui.on_row_clicked(|i, toggle| with_app(|a| a.row_clicked(i as usize, toggle)));
     ui.on_row_activated(|i| with_app(|a| a.row_activated(i as usize)));
     ui.on_copy_path(|as_uri| with_app(|a| a.copy_path(as_uri)));
@@ -2554,6 +3040,7 @@ fn main() -> Result<()> {
     ui.on_confirm_rejected(|| with_app(|a| a.confirm_rejected()));
     ui.on_cancel_transfers(|| with_app(|a| a.cancel_transfers()));
     let _ = sftp::CONFIRM_HOST.set(confirm_host);
+    let _ = sftp::ASK_PROMPTS.set(ask_prompts);
 
     ui.run()?;
     APP.with(|a| a.borrow_mut().take());
@@ -2815,5 +3302,70 @@ mod tests {
             names(SortColumn::Size, true),
             ["adir", "zdir", "b.txt", "c.txt", "a.txt"]
         );
+    }
+
+    #[test]
+    fn share_link_lifetimes() {
+        assert_eq!(expiry_text(3600), "1 hour");
+        assert_eq!(expiry_text(86400), "1 day");
+        assert_eq!(expiry_text(604800), "7 days");
+        assert_eq!(expiry_text(7200), "2 hours");
+        assert_eq!(expiry_text(90), "2 minutes");
+    }
+
+    #[test]
+    fn name_modes_match_the_ui() {
+        for mode in [
+            NameMode::NewFolder,
+            NameMode::Rename,
+            NameMode::NewBucket,
+            NameMode::LocalNewFolder,
+            NameMode::LocalRename,
+        ] {
+            assert_eq!(NameMode::from_index(mode as i32), Some(mode));
+        }
+        assert_eq!(NameMode::from_index(9), None);
+    }
+
+    #[test]
+    fn local_file_operations() {
+        assert!(check_local_name("notes.txt").is_ok());
+        assert!(check_local_name("").is_err());
+        assert!(check_local_name("..").is_err());
+        assert!(check_local_name("a/b").is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        std::fs::write(&a, "x").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "y").unwrap();
+        // Renaming never replaces a file.
+        let err = rename_local(&a, "b.txt").unwrap_err().to_string();
+        assert!(err.contains("already exists"), "{err}");
+        let c = rename_local(&a, "c.txt").unwrap();
+        assert_eq!(c, dir.path().join("c.txt"));
+        assert!(!a.exists() && c.exists());
+
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(sub.join("deep")).unwrap();
+        std::fs::write(sub.join("deep/f"), "z").unwrap();
+        delete_local(&c).unwrap();
+        delete_local(&sub).unwrap();
+        assert!(!c.exists() && !sub.exists());
+        assert!(delete_local(&sub).is_err());
+    }
+
+    /// Deleting a link to a folder removes the link and keeps the folder.
+    #[cfg(unix)]
+    #[test]
+    fn local_delete_keeps_link_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("keep"), "k").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        delete_local(&link).unwrap();
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert!(target.join("keep").exists());
     }
 }

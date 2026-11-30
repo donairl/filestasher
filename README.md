@@ -2,7 +2,7 @@
 
 A desktop file explorer for S3 and S3-compatible storage (AWS S3, MinIO, Ceph,
 Cloudflare R2, Wasabi, and others), for SFTP servers over SSH, directly or
-through jump hosts, and for FTP servers, written in Rust with a
+through jump hosts, and for FTP and FTPS servers, written in Rust with a
 [Slint](https://slint.dev) UI.
 
 ## Features
@@ -25,18 +25,27 @@ through jump hosts, and for FTP servers, written in Rust with a
   previous), Esc closes.
 - Right-click menu on the file list: open, preview, download, copy the path or
   the `s3://` URI to the clipboard.
+- Copy, cut and paste files and folders (Ctrl+C, Ctrl+X, Ctrl+V, the
+  right-click menu or the Paste button): within a server, between buckets,
+  and between servers in different tabs.
+- S3 share links: a download link that works without credentials for 1 hour,
+  1 day or 7 days, copied to the clipboard.
+- Create and delete S3 buckets from the bucket list.
 - Local folder pane on the right, with sortable columns, image preview and a
-  right-click menu. Drag files and folders from it onto the S3 list to upload,
+  right-click menu to rename, delete and create folders. Drag files and folders from it onto the S3 list to upload,
   or from the S3 list onto it to download.
 - Both side panels can be hidden, and resized by dragging their handles.
 - Asks before overwriting when a file already exists at the destination.
 - Create folders. Rename files and folders.
-- Keyboard: F5 refresh, Backspace up, Enter open, Delete delete, F2 rename.
+- Keyboard: F5 refresh, Backspace up, Enter open, Delete delete, F2 rename,
+  Ctrl+C / Ctrl+X / Ctrl+V copy, cut and paste. They act on the list clicked
+  last, the server list or the local pane.
 - Delete files and folders, always after a confirmation.
 - Transfer progress in the status bar.
 
-Not supported yet: copy/move, rename in the local pane, presigned URLs, drag
-and drop from other applications, creating or deleting buckets.
+Not supported yet: drag and drop from other applications, copy and paste
+between the local pane and a server (use upload and download), objects over
+5 GB in a server-side copy or rename.
 
 ## Requirements
 
@@ -91,15 +100,21 @@ Choose **SFTP (SSH)** as the protocol to browse a server over SSH.
 | Jump host     | Optional `user@host:port` to tunnel through, like `ssh -J`. Several hosts, comma separated, are chained in order. |
 | Jump password | Password for the jump hosts. Blank uses **Password**.              |
 
-The key file is tried first, then the password; the same key file is used on
-the jump hosts. Host keys are checked against `~/.ssh/known_hosts`: for a host
-seen for the first time the app shows the key fingerprint and asks before
-adding it, and a host whose key changed is refused.
-ssh-agent and one-time-code (keyboard-interactive) logins are not supported.
+Logins are tried in this order: the key file, when one is set; the keys in
+the running ssh-agent (`SSH_AUTH_SOCK`; Pageant on Windows); the default keys
+in `~/.ssh`, when no key file is set; the password; and keyboard-interactive.
+The same order is used on the jump hosts. With keyboard-interactive the server
+asks questions, such as a one-time code: the app shows them in a dialog. A
+single hidden password question is answered with **Password** once, without
+asking. Certificates held by the agent are not used.
 
-### FTP settings
+Host keys are checked against `~/.ssh/known_hosts`: for a host seen for the
+first time the app shows the key fingerprint and asks before adding it, and a
+host whose key changed is refused.
 
-Choose **FTP** as the protocol.
+### FTP and FTPS settings
+
+Choose **FTP**, or **FTPS (FTP over TLS)** for an encrypted connection.
 
 | Field        | Notes                                                              |
 | ------------ | ------------------------------------------------------------------ |
@@ -107,9 +122,14 @@ Choose **FTP** as the protocol.
 | Password     | Login password.                                                    |
 | Start folder | Folder the tab opens in. Blank opens the folder the server logs you into. |
 
-> **Security:** this is plain FTP, in passive mode. The password and the files
-> travel unencrypted; FTPS (FTP over TLS) is not supported. Prefer SFTP when
-> the server offers it.
+FTPS is explicit TLS (`AUTH TLS`, usually on port 21), in passive mode, with
+both the commands and the files encrypted. The server certificate is checked
+against the system's trusted certificates and the host name, like a browser
+does; a self-signed certificate is refused. Implicit FTPS (port 990) is not
+supported.
+
+> **Security:** plain **FTP** sends the password and the files unencrypted.
+> Prefer FTPS or SFTP when the server offers them.
 
 ## Configuration file
 
@@ -188,6 +208,24 @@ be entered again.
   (on a server: uploads it again), and warns when the file changed since it
   was opened. Line endings (LF or CRLF) are kept. A local file that cannot be
   written opens read-only.
+- **Paste** never replaces anything: when an item with the same name exists in
+  the destination folder, nothing is pasted. A folder cannot be pasted into
+  itself.
+- Within one tab, a move is a rename on SFTP and FTP, and on S3 within one
+  bucket. An S3 copy within one tab, also to another bucket, is done by the
+  server. Everything else, such as a copy between two servers, is downloaded
+  to a temporary file and uploaded again, file by file. A move deletes the
+  originals only after everything was copied. A cut is pasted once.
+- **Cancel** in the status bar also stops a paste; what was copied so far
+  stays, and the originals of a move are kept.
+- A share link is signed with the profile's keys and works for anyone who has
+  it, until it expires. It cannot be revoked early, except by changing those
+  keys. S3 allows at most 7 days.
+- **New Bucket** and **Delete Bucket** appear in the bucket list. Deleting
+  asks for the bucket name to be typed, and works only on an empty bucket.
+  On AWS a new bucket is created in the profile's region.
+- Deleting in the local pane deletes the files for good; nothing goes to the
+  trash. A link is deleted itself, not what it points to.
 - Errors are shown in the status bar of the tab.
 
 ## Project layout
@@ -197,7 +235,8 @@ be entered again.
 | `src/main.rs`   | Application state, UI callbacks, background jobs.          |
 | `src/s3.rs`     | S3 operations on top of `aws-sdk-s3`.                      |
 | `src/sftp.rs`   | SFTP operations and SSH jump hosts on top of `russh`.      |
-| `src/ftp.rs`    | FTP operations on top of `suppaftp`.                       |
+| `src/ftp.rs`    | FTP and FTPS operations on top of `suppaftp`.              |
+| `src/clip.rs`   | Copy and move: plans and runs a paste.                     |
 | `src/remote.rs` | Picks S3, SFTP or FTP for a tab.                           |
 | `src/config.rs` | Server profiles, load and save.                            |
 | `src/editor.rs` | Text file detection and line endings for the editor.       |
@@ -228,5 +267,7 @@ The release gets `filestasher-<tag>-linux-x86_64.tar.gz` and
 cargo test
 ```
 
-The unit tests cover the configuration file and the pure helpers. S3 operations
-are verified manually against a real endpoint.
+The unit tests cover the configuration file and the pure helpers. The tests
+marked `#[ignore]` need a real SFTP or FTP server; each one says which
+environment variables it reads. S3 operations are verified manually against a
+real endpoint.

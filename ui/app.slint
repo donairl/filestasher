@@ -11,6 +11,13 @@ export struct FindRange {
     end: int,
 }
 
+// One question of a keyboard-interactive SSH login.
+export struct PromptField {
+    label: string,
+    secret: bool,
+    value: string,
+}
+
 export struct FileEntry {
     name: string,
     is-dir: bool,
@@ -208,6 +215,8 @@ export component MainWindow inherits Window {
     in property <string> status;
     in property <bool> busy;
     in property <bool> in-bucket;
+    // The active tab is an S3 server: buckets and share links exist.
+    in property <bool> is-s3;
     in property <bool> can-go-up;
     in property <bool> has-more;
     in-out property <bool> search-open;
@@ -226,12 +235,10 @@ export component MainWindow inherits Window {
     // Downloads the selection into the local pane's folder, without asking.
     callback download-local();
     callback delete-selected();
-    callback create-folder(string);
     callback row-clicked(int, bool);
     // Shift+click: selects from the last clicked row to this one.
     callback row-range(int);
     callback ask-rename();
-    callback rename(string);
     // Enter: opens the one selected row; true = in the local pane.
     callback activate-selected(bool);
     // The pane that was clicked last gets the keyboard shortcuts.
@@ -240,6 +247,14 @@ export component MainWindow inherits Window {
     callback row-context(int);
     // Copies the paths of the selected rows; true = as s3:// URIs.
     callback copy-path(bool);
+    // Copies a download link to the selected files that works without
+    // credentials for this many seconds. S3 only.
+    callback share-link(int);
+    // Puts the selected rows on the file clipboard; true = cut (move).
+    callback clip-copy(bool);
+    // Pastes the file clipboard into the active tab's folder.
+    callback paste();
+    in property <bool> can-paste;
 
     // Puts text on the system clipboard, through a hidden text input.
     public function copy-to-clipboard(text: string) {
@@ -260,6 +275,8 @@ export component MainWindow inherits Window {
     callback local-row-range(int);
     callback local-row-context(int);
     callback local-row-activated(int);
+    callback local-ask-rename();
+    callback local-delete-selected();
     in property <int> local-sort-column: 2;
     in property <bool> local-sort-descending: true;
     callback local-sort-by(int);
@@ -337,7 +354,7 @@ export component MainWindow inherits Window {
     in-out property <string> form-secret-key;
     in-out property <string> form-bucket;
     in-out property <bool> form-path-style;
-    // 0 = S3, 1 = SFTP, 2 = FTP.
+    // 0 = S3, 1 = SFTP, 2 = FTP, 3 = FTPS.
     in-out property <int> form-protocol;
     property <bool> form-s3: root.form-protocol == 0;
     property <bool> form-sftp: root.form-protocol == 1;
@@ -369,6 +386,9 @@ export component MainWindow inherits Window {
     in property <string> confirm-title: "Confirm delete";
     // Label of the button that says yes.
     in property <string> confirm-action: "Delete";
+    // When set, the user must type this text before the button works.
+    in property <string> confirm-expect;
+    in-out property <string> confirm-input;
     callback confirm-accepted();
     callback confirm-rejected();
     callback cancel-transfers();
@@ -394,11 +414,25 @@ export component MainWindow inherits Window {
     // Text, what to look for, where to start, forward or backward.
     callback editor-find(string, string, int, bool) -> FindRange;
 
-    // New folder dialog
+    // Name dialog: new folder, rename or new bucket.
     in-out property <bool> newfolder-open;
     in-out property <string> newfolder-name;
-    // The dialog renames the selected entry instead of creating a folder.
-    in-out property <bool> renaming;
+    // 0 new folder, 1 rename, 2 new bucket, 3 local new folder, 4 local rename.
+    in-out property <int> name-mode;
+    callback name-entered(int, string);
+    function ask-name(mode: int) {
+        root.newfolder-name = "";
+        root.name-mode = mode;
+        root.newfolder-open = true;
+    }
+
+    // Questions of a keyboard-interactive SSH login.
+    in-out property <bool> prompt-open;
+    in property <string> prompt-title;
+    in property <string> prompt-text;
+    in-out property <[PromptField]> prompt-fields;
+    // true = answered, false = cancelled.
+    callback prompt-answered(bool);
 
     clipboard := TextInput {
         visible: false;
@@ -416,7 +450,7 @@ export component MainWindow inherits Window {
                 root.preview-open = false;
                 return accept;
             }
-            if (root.editor-open || root.server-dialog-open || root.newfolder-open || root.conflict-open || root.confirm-open || root.preview-open) {
+            if (root.editor-open || root.server-dialog-open || root.newfolder-open || root.conflict-open || root.confirm-open || root.preview-open || root.prompt-open) {
                 return reject;
             }
             if (ev.text == Key.F5) {
@@ -433,10 +467,18 @@ export component MainWindow inherits Window {
                 }
             } else if (ev.text == Key.Return) {
                 root.activate-selected(root.keys-local);
-            } else if (ev.text == Key.Delete && !root.keys-local && root.in-bucket) {
+            } else if (ev.text == Key.Delete && root.keys-local) {
+                root.local-delete-selected();
+            } else if (ev.text == Key.F2 && root.keys-local) {
+                root.local-ask-rename();
+            } else if (ev.text == Key.Delete && (root.in-bucket || root.is-s3)) {
                 root.delete-selected();
-            } else if (ev.text == Key.F2 && !root.keys-local && root.in-bucket) {
+            } else if (ev.text == Key.F2 && root.in-bucket) {
                 root.ask-rename();
+            } else if (ev.modifiers.control && (ev.text == "c" || ev.text == "x") && !root.keys-local && root.in-bucket) {
+                root.clip-copy(ev.text == "x");
+            } else if (ev.modifiers.control && ev.text == "v" && !root.keys-local && root.can-paste) {
+                root.paste();
             } else {
                 return reject;
             }
@@ -739,20 +781,27 @@ export component MainWindow inherits Window {
                 }
 
                 IconButton {
-                    icon: @image-url("icons/folder-plus.svg");
-                    tooltip: "New Folder";
-                    enabled: root.in-bucket;
+                    icon: @image-url("icons/paste.svg");
+                    tooltip: "Paste";
+                    enabled: root.can-paste;
                     clicked => {
-                        root.newfolder-name = "";
-                        root.renaming = false;
-                        root.newfolder-open = true;
+                        root.paste();
+                    }
+                }
+
+                IconButton {
+                    icon: @image-url("icons/folder-plus.svg");
+                    tooltip: root.in-bucket ? "New Folder" : "New Bucket";
+                    enabled: root.in-bucket || root.is-s3;
+                    clicked => {
+                        root.ask-name(root.in-bucket ? 0 : 2);
                     }
                 }
 
                 IconButton {
                     icon: @image-url("icons/trash.svg");
-                    tooltip: "Delete";
-                    enabled: root.in-bucket;
+                    tooltip: root.in-bucket ? "Delete" : "Delete Bucket";
+                    enabled: root.in-bucket || root.is-s3;
                     clicked => {
                         root.delete-selected();
                     }
@@ -841,6 +890,50 @@ export component MainWindow inherits Window {
                                     root.copy-path(true);
                                 }
                             }
+                            if root.is-s3 && root.in-bucket && !entry.is-dir: Menu {
+                                title: "Copy Share Link";
+                                MenuItem {
+                                    title: "Valid 1 hour";
+                                    activated => {
+                                        root.share-link(3600);
+                                    }
+                                }
+                                MenuItem {
+                                    title: "Valid 1 day";
+                                    activated => {
+                                        root.share-link(86400);
+                                    }
+                                }
+                                MenuItem {
+                                    title: "Valid 7 days";
+                                    activated => {
+                                        root.share-link(604800);
+                                    }
+                                }
+                            }
+                            MenuSeparator { }
+                            MenuItem {
+                                title: "Copy";
+                                enabled: root.in-bucket;
+                                activated => {
+                                    root.clip-copy(false);
+                                }
+                            }
+                            MenuItem {
+                                title: "Cut";
+                                enabled: root.in-bucket;
+                                activated => {
+                                    root.clip-copy(true);
+                                }
+                            }
+                            MenuItem {
+                                title: "Paste";
+                                enabled: root.can-paste;
+                                activated => {
+                                    root.paste();
+                                }
+                            }
+                            MenuSeparator { }
                             MenuItem {
                                 title: "Rename";
                                 enabled: root.in-bucket;
@@ -853,6 +946,12 @@ export component MainWindow inherits Window {
                                 enabled: root.in-bucket;
                                 activated => {
                                     root.download-local();
+                                }
+                            }
+                            if !root.in-bucket && root.is-s3: MenuItem {
+                                title: "Delete Bucket";
+                                activated => {
+                                    root.delete-selected();
                                 }
                             }
                         }
@@ -1066,6 +1165,14 @@ export component MainWindow inherits Window {
                     }
 
                     IconButton {
+                        icon: @image-url("icons/folder-plus.svg");
+                        tooltip: "New Folder";
+                        clicked => {
+                            root.ask-name(3);
+                        }
+                    }
+
+                    IconButton {
                         icon: @image-url("icons/folder.svg");
                         tooltip: "Choose folder";
                         clicked => {
@@ -1148,6 +1255,25 @@ export component MainWindow inherits Window {
                                     enabled: root.in-bucket;
                                     activated => {
                                         root.dropped(true);
+                                    }
+                                }
+                                MenuSeparator { }
+                                MenuItem {
+                                    title: "Rename";
+                                    activated => {
+                                        root.local-ask-rename();
+                                    }
+                                }
+                                MenuItem {
+                                    title: "New Folder";
+                                    activated => {
+                                        root.ask-name(3);
+                                    }
+                                }
+                                MenuItem {
+                                    title: "Delete";
+                                    activated => {
+                                        root.local-delete-selected();
                                     }
                                 }
                             }
@@ -1338,7 +1464,7 @@ export component MainWindow inherits Window {
 
             ComboBox {
                 horizontal-stretch: 1;
-                model: ["S3", "SFTP (SSH)", "FTP"];
+                model: ["S3", "SFTP (SSH)", "FTP", "FTPS (FTP over TLS)"];
                 current-index <=> root.form-protocol;
             }
         }
@@ -1424,6 +1550,13 @@ export component MainWindow inherits Window {
             hint: "blank: same as password";
             secret: true;
             value <=> root.form-jump-password;
+        }
+
+        if root.form-protocol == 2: Text {
+            text: "Plain FTP sends the password and the files unencrypted. Prefer FTPS or SFTP.";
+            wrap: word-wrap;
+            font-size: 11px;
+            opacity: 0.8;
         }
 
         Text {
@@ -1739,19 +1872,16 @@ export component MainWindow inherits Window {
     }
 
     if root.newfolder-open: Modal {
-        title: root.renaming ? "Rename" : "New folder";
+        property <bool> renaming: root.name-mode == 1 || root.name-mode == 4;
+        title: self.renaming ? "Rename" : root.name-mode == 2 ? "New bucket" : root.name-mode == 3 ? "New local folder" : "New folder";
         box-width: 380px;
         function done() {
             root.newfolder-open = false;
-            if (root.renaming) {
-                root.rename(root.newfolder-name);
-            } else {
-                root.create-folder(root.newfolder-name);
-            }
+            root.name-entered(root.name-mode, root.newfolder-name);
         }
         LineEdit {
             text <=> root.newfolder-name;
-            placeholder-text: root.renaming ? "New name" : "Folder name";
+            placeholder-text: renaming ? "New name" : root.name-mode == 2 ? "Bucket name (lowercase)" : "Folder name";
             init => {
                 self.focus();
             }
@@ -1773,8 +1903,8 @@ export component MainWindow inherits Window {
             }
 
             Button {
-                text: root.renaming ? "Rename" : "Create";
-                icon: root.renaming ? @image-url("icons/check.svg") : @image-url("icons/folder-plus.svg");
+                text: renaming ? "Rename" : "Create";
+                icon: renaming ? @image-url("icons/check.svg") : @image-url("icons/folder-plus.svg");
                 colorize-icon: true;
                 primary: true;
                 clicked => {
@@ -1832,6 +1962,14 @@ export component MainWindow inherits Window {
             wrap: word-wrap;
         }
 
+        if root.confirm-expect != "": LineEdit {
+            text <=> root.confirm-input;
+            placeholder-text: root.confirm-expect;
+            init => {
+                self.focus();
+            }
+        }
+
         HorizontalLayout {
             spacing: 6px;
             alignment: end;
@@ -1850,9 +1988,71 @@ export component MainWindow inherits Window {
                 icon: root.confirm-action == "Delete" ? @image-url("icons/trash.svg") : @image-url("icons/check.svg");
                 colorize-icon: true;
                 primary: true;
+                enabled: root.confirm-expect == "" || root.confirm-input == root.confirm-expect;
                 clicked => {
                     root.confirm-open = false;
                     root.confirm-accepted();
+                }
+            }
+        }
+    }
+
+    if root.prompt-open: Modal {
+        title: root.prompt-title;
+        box-width: 440px;
+        if root.prompt-text != "": Text {
+            text: root.prompt-text;
+            wrap: word-wrap;
+        }
+
+        for field[i] in root.prompt-fields: HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: field.label;
+                vertical-alignment: center;
+                max-width: 180px;
+                wrap: word-wrap;
+            }
+
+            LineEdit {
+                horizontal-stretch: 1;
+                input-type: field.secret ? InputType.password : InputType.text;
+                init => {
+                    if (i == 0) {
+                        self.focus();
+                    }
+                }
+                edited(text) => {
+                    root.prompt-fields[i].value = text;
+                }
+                accepted => {
+                    root.prompt-open = false;
+                    root.prompt-answered(true);
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: end;
+            Button {
+                text: "Cancel";
+                icon: @image-url("icons/close.svg");
+                colorize-icon: true;
+                clicked => {
+                    root.prompt-open = false;
+                    root.prompt-answered(false);
+                }
+            }
+
+            Button {
+                text: "Log in";
+                icon: @image-url("icons/check.svg");
+                colorize-icon: true;
+                primary: true;
+                clicked => {
+                    root.prompt-open = false;
+                    root.prompt-answered(true);
                 }
             }
         }

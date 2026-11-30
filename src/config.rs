@@ -85,6 +85,8 @@ pub enum Protocol {
     S3 = 0,
     Sftp = 1,
     Ftp = 2,
+    /// FTP with explicit TLS (`AUTH TLS`) on the control and data connections.
+    Ftps = 3,
 }
 
 impl Protocol {
@@ -92,8 +94,14 @@ impl Protocol {
         match index {
             1 => Protocol::Sftp,
             2 => Protocol::Ftp,
+            3 => Protocol::Ftps,
             _ => Protocol::S3,
         }
+    }
+
+    /// FTP, with or without TLS.
+    pub fn is_ftp(self) -> bool {
+        matches!(self, Protocol::Ftp | Protocol::Ftps)
     }
 }
 
@@ -319,6 +327,11 @@ mod tests {
         let cfg: Config =
             toml::from_str("[[servers]]\nname = \"x\"\nprotocol = \"ftp\"\n").unwrap();
         assert_eq!(cfg.servers[0].protocol, Protocol::Ftp);
+        let cfg: Config =
+            toml::from_str("[[servers]]\nname = \"x\"\nprotocol = \"ftps\"\n").unwrap();
+        assert_eq!(cfg.servers[0].protocol, Protocol::Ftps);
+        assert!(Protocol::Ftps.is_ftp() && !Protocol::Sftp.is_ftp());
+        assert_eq!(Protocol::from_index(Protocol::Ftps as i32), Protocol::Ftps);
     }
 
     #[cfg(unix)]
