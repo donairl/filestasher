@@ -28,7 +28,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use config::{Config, Protocol, ServerProfile};
 use remote::Remote;
-use s3::{Entry, Page};
+use s3::{Entry, Page, Stat};
 use util::{format_size, format_time, is_image, parent_prefix, safe_join};
 
 slint::include_modules!();
@@ -104,6 +104,26 @@ struct TransferFile {
     size: u64,
     /// The destination already has this file.
     exists: bool,
+    /// The destination's copy has the same size and is at least as new, so
+    /// it is most likely the same file. Never set when `exists` is not.
+    unchanged: bool,
+}
+
+/// Whether a destination file with `dest` metadata most likely already holds
+/// `src`: same size, and written no earlier. A missing time counts as changed.
+// ponytail: FTP listings give times in the server's zone, without saying
+// which, so on a server ahead of UTC an FTP copy looks newer than it is. Use
+// MDTM (always UTC) for the compared files if that bites.
+fn is_unchanged(src: Stat, dest: Stat) -> bool {
+    src.0 == dest.0 && matches!((src.1, dest.1), (Some(s), Some(d)) if d >= s)
+}
+
+/// Modification time of local metadata, in Unix seconds.
+fn local_mtime(meta: &std::fs::Metadata) -> Option<i64> {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
 }
 
 enum TransferKind {
@@ -153,7 +173,19 @@ impl Transfer {
         if names.len() > 5 {
             text.push_str(&format!("\n  … and {} more", names.len() - 5));
         }
+        let unchanged = self.unchanged_count();
+        if unchanged > 0 {
+            text.push_str(&format!(
+                "\n\n{unchanged} of them have the same size and are not older than \
+                 the file being transferred. Skip unchanged leaves those alone and \
+                 overwrites the rest."
+            ));
+        }
         text
+    }
+
+    fn unchanged_count(&self) -> usize {
+        self.files.iter().filter(|f| f.unchanged).count()
     }
 
     /// Transfers every file, in order. A file that fails is skipped and
@@ -1706,36 +1738,43 @@ impl App {
             Err(e) => return self.set_status(tab_id, format!("Error: {e:#}")),
         };
         if !plan.files.iter().any(|f| f.exists) {
-            return self.run_transfer(plan, 0);
+            return self.run_transfer(plan, 0, "");
         }
         let text = plan.conflict_text();
+        let unchanged = plan.unchanged_count() > 0;
         self.state.borrow_mut().pending_transfer = Some(plan);
         let ui = self.ui();
         ui.set_conflict_text(text.into());
+        ui.set_conflict_can_skip_unchanged(unchanged);
         ui.set_conflict_open(true);
     }
 
     /// Answer to the overwrite question: 0 overwrite, 1 skip existing files,
-    /// anything else cancels.
+    /// 3 skip unchanged files, anything else cancels.
     fn conflict_choice(&self, choice: i32) {
         let Some(mut plan) = self.state.borrow_mut().pending_transfer.take() else {
             return;
         };
-        let mut skipped = 0;
-        match choice {
-            0 => {}
+        let before = plan.files.len();
+        let why = match choice {
+            0 => "",
             1 => {
-                let before = plan.files.len();
                 plan.files.retain(|f| !f.exists);
-                skipped = before - plan.files.len();
+                "existing"
+            }
+            3 => {
+                plan.files.retain(|f| !f.unchanged);
+                "unchanged"
             }
             _ => return self.set_status(plan.tab_id, "Cancelled, nothing was transferred.".into()),
-        }
-        self.run_transfer(plan, skipped);
+        };
+        let skipped = before - plan.files.len();
+        self.run_transfer(plan, skipped, why);
     }
 
-    /// `skipped_existing` is only reported in the final status.
-    fn run_transfer(&self, plan: Transfer, skipped_existing: usize) {
+    /// `skipped` files, left out because they are `why`, are only reported
+    /// in the final status.
+    fn run_transfer(&self, plan: Transfer, skipped: usize, why: &'static str) {
         self.rt.spawn(async move {
             let out = plan.run().await;
             on_ui(move |app| {
@@ -1746,8 +1785,8 @@ impl App {
                     TransferKind::Upload { .. } => format!("Uploaded {} file(s)", out.done),
                 };
                 msg.push_str(&out.summary(plan.files.len()));
-                if skipped_existing > 0 {
-                    msg.push_str(&format!(", skipped {skipped_existing} existing"));
+                if skipped > 0 {
+                    msg.push_str(&format!(", skipped {skipped} {why}"));
                 }
                 if plan.skipped_unsafe > 0 {
                     msg.push_str(&format!(
@@ -2702,24 +2741,19 @@ fn read_local_dir(dir: &std::path::Path) -> Result<Vec<LocalEntry>> {
             path: item.path(),
             is_dir: meta.is_dir(),
             size: meta.len(),
-            modified: meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64),
+            modified: local_mtime(&meta),
         });
     }
     Ok(out)
 }
 
-/// Expands files and folders into (local path, object key, size). Folders are
-/// walked recursively; symlinked folders are not followed.
-fn collect_uploads(paths: &[PathBuf], prefix: &str) -> Result<Vec<(PathBuf, String, u64)>> {
-    fn walk(
-        path: &std::path::Path,
-        key: String,
-        out: &mut Vec<(PathBuf, String, u64)>,
-    ) -> Result<()> {
+/// A file to upload: (local path, object key, size and modification time).
+type Upload = (PathBuf, String, Stat);
+
+/// Expands files and folders into uploads. Folders are walked recursively;
+/// symlinked folders are not followed.
+fn collect_uploads(paths: &[PathBuf], prefix: &str) -> Result<Vec<Upload>> {
+    fn walk(path: &std::path::Path, key: String, out: &mut Vec<Upload>) -> Result<()> {
         if std::fs::symlink_metadata(path)?.is_dir() {
             for item in std::fs::read_dir(path)? {
                 let item = item?;
@@ -2732,7 +2766,7 @@ fn collect_uploads(paths: &[PathBuf], prefix: &str) -> Result<Vec<(PathBuf, Stri
         } else if let Ok(meta) = std::fs::metadata(path)
             && meta.is_file()
         {
-            out.push((path.to_path_buf(), key, meta.len()));
+            out.push((path.to_path_buf(), key, (meta.len(), local_mtime(&meta))));
         }
         Ok(())
     }
@@ -2772,22 +2806,26 @@ async fn plan_upload(
         .await??
     };
     // One request per top-level item: a listing for folders, a HEAD for files.
-    let mut existing = std::collections::HashSet::new();
+    let mut existing = std::collections::HashMap::new();
     for (key, is_dir) in tops {
         if is_dir {
             let under = client.list_all(&bucket, &format!("{key}/")).await?;
-            existing.extend(under.into_iter().map(|(k, _)| k));
-        } else if client.object_exists(&bucket, &key).await? {
-            existing.insert(key);
+            existing.extend(under.into_iter().map(|(k, size, t)| (k, (size, t))));
+        } else if let Some(stat) = client.stat(&bucket, &key).await? {
+            existing.insert(key, stat);
         }
     }
     let files = uploads
         .into_iter()
-        .map(|(local, key, size)| TransferFile {
-            exists: existing.contains(&key),
-            local,
-            key,
-            size,
+        .map(|(local, key, src)| {
+            let dest = existing.get(&key);
+            TransferFile {
+                exists: dest.is_some(),
+                unchanged: dest.is_some_and(|&d| is_unchanged(src, d)),
+                local,
+                key,
+                size: src.0,
+            }
         })
         .collect();
     Ok(Transfer {
@@ -2809,36 +2847,49 @@ async fn plan_download(
     items: &[Entry],
     dest: PathBuf,
 ) -> Result<Transfer> {
-    // (key, path relative to dest, size)
-    let mut found: Vec<(String, String, u64)> = Vec::new();
+    // (key, path relative to dest, size and modification time)
+    let mut found: Vec<(String, String, Stat)> = Vec::new();
     for item in items {
         if !item.is_dir {
-            found.push((item.key.clone(), item.name.clone(), item.size));
+            found.push((
+                item.key.clone(),
+                item.name.clone(),
+                (item.size, item.modified),
+            ));
             continue;
         }
-        for (key, size) in client.list_all(&bucket, &item.key).await? {
+        for (key, size, modified) in client.list_all(&bucket, &item.key).await? {
             // Folder marker objects have nothing to download.
             if key.ends_with('/') {
                 continue;
             }
             let rest = key.strip_prefix(&item.key).unwrap_or(&key);
-            found.push((key.clone(), format!("{}/{rest}", item.name), size));
+            found.push((
+                key.clone(),
+                format!("{}/{rest}", item.name),
+                (size, modified),
+            ));
         }
     }
     let base = dest.clone();
     let (files, skipped_unsafe) = tokio::task::spawn_blocking(move || {
         let mut files = Vec::new();
         let mut skipped = 0;
-        for (key, rel, size) in found {
-            match safe_join(&base, &rel) {
-                Some(local) => files.push(TransferFile {
-                    exists: local.exists(),
-                    local,
-                    key,
-                    size,
-                }),
-                None => skipped += 1,
-            }
+        for (key, rel, src) in found {
+            let Some(local) = safe_join(&base, &rel) else {
+                skipped += 1;
+                continue;
+            };
+            // Follows links, as writing the file will.
+            let dest = std::fs::metadata(&local).ok();
+            files.push(TransferFile {
+                exists: local.exists(),
+                unchanged: dest
+                    .is_some_and(|m| m.is_file() && is_unchanged(src, (m.len(), local_mtime(&m)))),
+                local,
+                key,
+                size: src.0,
+            });
         }
         (files, skipped)
     })
@@ -3102,7 +3153,8 @@ mod tests {
         let mut uploads =
             collect_uploads(&[root.join("docs"), root.join("b.txt")], "base/").unwrap();
         uploads.sort_by(|a, b| a.1.cmp(&b.1));
-        let keys: Vec<(&str, u64)> = uploads.iter().map(|u| (u.1.as_str(), u.2)).collect();
+        assert!(uploads.iter().all(|u| u.2.1.is_some()));
+        let keys: Vec<(&str, u64)> = uploads.iter().map(|u| (u.1.as_str(), u.2.0)).collect();
         assert_eq!(
             keys,
             [
@@ -3115,11 +3167,12 @@ mod tests {
 
     #[test]
     fn conflict_question() {
-        let file = |key: &str, exists| TransferFile {
+        let file = |key: &str, exists, unchanged| TransferFile {
             local: PathBuf::from("/src").join(key),
             key: format!("base/{key}"),
             size: 1,
             exists,
+            unchanged,
         };
         let plan = Transfer {
             tab_id: 1,
@@ -3129,9 +3182,9 @@ mod tests {
                 prefix: "base/".into(),
             },
             files: vec![
-                file("a.txt", true),
-                file("d/b.txt", true),
-                file("c.txt", false),
+                file("a.txt", true, false),
+                file("d/b.txt", true, false),
+                file("c.txt", false, false),
             ],
             skipped_unsafe: 0,
         };
@@ -3139,6 +3192,31 @@ mod tests {
             plan.conflict_text(),
             "2 of 3 file(s) already exist in s3://bkt/base/:\n\n  a.txt\n  d/b.txt"
         );
+
+        let mut plan = plan;
+        plan.files[1].unchanged = true;
+        assert_eq!(plan.unchanged_count(), 1);
+        assert!(
+            plan.conflict_text().ends_with(
+                "\n\n1 of them have the same size and are not older than the file \
+                 being transferred. Skip unchanged leaves those alone and overwrites \
+                 the rest."
+            ),
+            "{}",
+            plan.conflict_text()
+        );
+    }
+
+    #[test]
+    fn unchanged_means_same_size_and_not_older() {
+        assert!(is_unchanged((5, Some(100)), (5, Some(100))));
+        assert!(is_unchanged((5, Some(100)), (5, Some(200))));
+        // Older at the destination: the source may hold newer edits.
+        assert!(!is_unchanged((5, Some(200)), (5, Some(100))));
+        assert!(!is_unchanged((5, Some(100)), (6, Some(200))));
+        // Without both times nothing can be told.
+        assert!(!is_unchanged((5, None), (5, Some(200))));
+        assert!(!is_unchanged((5, Some(100)), (5, None)));
     }
 
     /// A failed file does not stop the batch, and Cancel removes the partial
@@ -3168,6 +3246,7 @@ mod tests {
             key: format!("{base}{name}"),
             size: 0,
             exists: false,
+            unchanged: false,
         };
         let plan = |kind, files| Transfer {
             tab_id: 1,

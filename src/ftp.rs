@@ -18,7 +18,7 @@ use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard};
 
 use crate::config::{Protocol, ServerProfile};
 use crate::remote::{abs, ancestors, pump, save_to};
-use crate::s3::{Entry, Page, Progress};
+use crate::s3::{Entry, Listed, Page, Progress, Stat};
 use crate::sftp::parse_host;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -102,6 +102,14 @@ async fn list(ftp: &mut AsyncFtpStream, dir: &str) -> Result<Vec<File>> {
 
 /// The entry at `key`, looked up in the listing of its parent. FTP has no
 /// portable way to ask about a single path.
+/// Modification time from a listing line, in Unix seconds.
+fn mtime(f: &File) -> Option<i64> {
+    f.modified()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs() as i64)
+}
+
 async fn find(ftp: &mut AsyncFtpStream, key: &str) -> Option<File> {
     let path = abs(key);
     let (parent, name) = path.rsplit_once('/')?;
@@ -193,11 +201,7 @@ impl Conn {
                 name,
                 is_dir,
                 size: f.size() as u64,
-                modified: f
-                    .modified()
-                    .duration_since(UNIX_EPOCH)
-                    .ok()
-                    .map(|d| d.as_secs() as i64),
+                modified: mtime(&f),
             });
         }
         Ok(Page {
@@ -208,14 +212,14 @@ impl Conn {
 
     /// Same contract as [`crate::sftp::Conn::list_all`]: files first, then
     /// folders deepest first and `prefix` last; links are never followed.
-    pub async fn list_all(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+    pub async fn list_all(&self, prefix: &str) -> Result<Vec<Listed>> {
         let mut ftp = self.lock(&self.browse).await?;
         if !prefix.is_empty() {
             match find(&mut ftp, prefix).await {
                 Some(f) if f.is_directory() => {}
                 // A link to a folder is one file here: deleting it must
                 // remove the link, never what it points to.
-                Some(_) => return Ok(vec![(prefix.trim_end_matches('/').to_string(), 0)]),
+                Some(_) => return Ok(vec![(prefix.trim_end_matches('/').to_string(), 0, None)]),
                 None => return Ok(Vec::new()),
             }
         }
@@ -229,18 +233,25 @@ impl Conn {
                 if f.is_directory() {
                     dirs.push(format!("{dir}{}/", f.name()));
                 } else {
-                    files.push((format!("{dir}{}", f.name()), f.size() as u64));
+                    files.push((format!("{dir}{}", f.name()), f.size() as u64, mtime(&f)));
                 }
             }
         }
         // Every folder was found after its parent.
-        files.extend(dirs.into_iter().rev().map(|d| (d, 0)));
+        files.extend(dirs.into_iter().rev().map(|d| (d, 0, None)));
         Ok(files)
     }
 
     pub async fn object_exists(&self, key: &str) -> Result<bool> {
         let mut ftp = self.lock(&self.browse).await?;
         Ok(find(&mut ftp, key).await.is_some())
+    }
+
+    pub async fn stat(&self, key: &str) -> Result<Option<Stat>> {
+        let mut ftp = self.lock(&self.browse).await?;
+        Ok(find(&mut ftp, key)
+            .await
+            .map(|f| (f.size() as u64, mtime(&f))))
     }
 
     pub async fn get_bytes(&self, key: &str) -> Result<Vec<u8>> {
@@ -400,9 +411,9 @@ async fn ftp_round_trip() {
     assert!(!conn.object_exists(&format!("{base}empty/")).await.unwrap());
 
     let all = conn.list_all(&base).await.unwrap();
-    assert_eq!(all[0], (key.clone(), data.len() as u64));
+    assert_eq!((&all[0].0, all[0].1), (&key, data.len() as u64));
     assert_eq!(all.last().unwrap().0, base);
-    let keys: Vec<String> = all.into_iter().map(|(k, _)| k).collect();
+    let keys: Vec<String> = all.into_iter().map(|(k, ..)| k).collect();
     conn.delete_keys(&keys).await.unwrap();
     assert!(conn.list_all(&base).await.unwrap().is_empty());
 }

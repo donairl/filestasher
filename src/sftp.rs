@@ -22,7 +22,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::config::ServerProfile;
 use crate::remote::{abs, ancestors, pump, save_to};
-use crate::s3::{Entry, Page, Progress};
+use crate::s3::{Entry, Listed, Page, Progress, Stat};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -478,7 +478,7 @@ impl Conn {
     /// then the folders (keys ending in `/`) deepest first and `prefix`
     /// itself last, so deleting in this order empties each folder before
     /// removing it. A missing folder is empty.
-    pub async fn list_all(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
+    pub async fn list_all(&self, prefix: &str) -> Result<Vec<Listed>> {
         let sftp = self.sftp().await?;
         match sftp.symlink_metadata(abs(prefix)).await {
             Ok(meta) if meta.file_type().is_dir() => {}
@@ -486,7 +486,7 @@ impl Conn {
             // the link, never what it points to.
             // ponytail: so downloading a linked folder fails; follow links on
             // download when that matters.
-            Ok(_) => return Ok(vec![(prefix.trim_end_matches('/').to_string(), 0)]),
+            Ok(_) => return Ok(vec![(prefix.trim_end_matches('/').to_string(), 0, None)]),
             Err(SftpError::Status(s)) if s.status_code == StatusCode::NoSuchFile => {
                 return Ok(Vec::new());
             }
@@ -507,17 +507,29 @@ impl Conn {
                 if meta.file_type().is_dir() {
                     dirs.push(format!("{dir}{}/", e.file_name()));
                 } else {
-                    files.push((format!("{dir}{}", e.file_name()), meta.size.unwrap_or(0)));
+                    files.push((
+                        format!("{dir}{}", e.file_name()),
+                        meta.size.unwrap_or(0),
+                        meta.mtime.map(i64::from),
+                    ));
                 }
             }
         }
         // Every folder was found after its parent.
-        files.extend(dirs.into_iter().rev().map(|d| (d, 0)));
+        files.extend(dirs.into_iter().rev().map(|d| (d, 0, None)));
         Ok(files)
     }
 
     pub async fn object_exists(&self, key: &str) -> Result<bool> {
         Ok(self.sftp().await?.try_exists(abs(key)).await?)
+    }
+
+    pub async fn stat(&self, key: &str) -> Result<Option<Stat>> {
+        match self.sftp().await?.metadata(abs(key)).await {
+            Ok(meta) => Ok(Some((meta.size.unwrap_or(0), meta.mtime.map(i64::from)))),
+            Err(SftpError::Status(s)) if s.status_code == StatusCode::NoSuchFile => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("read {}", abs(key))),
+        }
     }
 
     pub async fn get_bytes(&self, key: &str) -> Result<Vec<u8>> {
@@ -709,9 +721,10 @@ async fn sftp_round_trip() {
     assert!(!conn.object_exists(&format!("{base}empty/")).await.unwrap());
 
     let all = conn.list_all(&base).await.unwrap();
-    assert_eq!(all[0], (key.clone(), data.len() as u64));
+    assert_eq!((&all[0].0, all[0].1), (&key, data.len() as u64));
+    assert!(all[0].2.is_some());
     assert_eq!(all.last().unwrap().0, base);
-    let keys: Vec<String> = all.into_iter().map(|(k, _)| k).collect();
+    let keys: Vec<String> = all.into_iter().map(|(k, ..)| k).collect();
     conn.delete_keys(&keys).await.unwrap();
     assert!(conn.list_all(&base).await.unwrap().is_empty());
 }

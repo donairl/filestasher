@@ -26,6 +26,13 @@ const MAX_PARTS: u64 = 10_000;
 /// Entries fetched per listing request.
 const PAGE_SIZE: i32 = 1000;
 
+/// A file found by a recursive listing: (key, size, modified). Folders, on
+/// the servers that have them, come with size 0 and no time.
+pub type Listed = (String, u64, Option<i64>);
+
+/// Size and modification time (Unix seconds) of one file.
+pub type Stat = (u64, Option<i64>);
+
 /// Called with the number of bytes just transferred.
 pub type Progress<'a> = &'a (dyn Fn(u64) + Send + Sync);
 
@@ -187,8 +194,8 @@ pub async fn list_page(
     Ok(Page { entries: out, next })
 }
 
-/// Every object under `prefix`, as (key, size).
-pub async fn list_all(client: &Client, bucket: &str, prefix: &str) -> Result<Vec<(String, u64)>> {
+/// Every object under `prefix`, as (key, size, modified).
+pub async fn list_all(client: &Client, bucket: &str, prefix: &str) -> Result<Vec<Listed>> {
     let mut out = Vec::new();
     let mut pages = client
         .list_objects_v2()
@@ -200,7 +207,11 @@ pub async fn list_all(client: &Client, bucket: &str, prefix: &str) -> Result<Vec
         let page = page.map_err(|e| sdk_err("list objects", e))?;
         for obj in page.contents() {
             if let Some(key) = obj.key() {
-                out.push((key.to_string(), obj.size().unwrap_or(0).max(0) as u64));
+                out.push((
+                    key.to_string(),
+                    obj.size().unwrap_or(0).max(0) as u64,
+                    obj.last_modified().map(|d| d.secs()),
+                ));
             }
         }
     }
@@ -212,6 +223,18 @@ pub async fn object_exists(client: &Client, bucket: &str, key: &str) -> Result<b
     match client.head_object().bucket(bucket).key(key).send().await {
         Ok(_) => Ok(true),
         Err(e) if e.as_service_error().is_some_and(|s| s.is_not_found()) => Ok(false),
+        Err(e) => Err(sdk_err(&format!("check {key}"), e)),
+    }
+}
+
+/// Size and modification time of the object at `key`, if there is one.
+pub async fn stat(client: &Client, bucket: &str, key: &str) -> Result<Option<Stat>> {
+    match client.head_object().bucket(bucket).key(key).send().await {
+        Ok(o) => Ok(Some((
+            o.content_length().unwrap_or(0).max(0) as u64,
+            o.last_modified().map(|d| d.secs()),
+        ))),
+        Err(e) if e.as_service_error().is_some_and(|s| s.is_not_found()) => Ok(None),
         Err(e) => Err(sdk_err(&format!("check {key}"), e)),
     }
 }
@@ -491,7 +514,7 @@ pub async fn copy_object(
 pub async fn rename(client: &Client, bucket: &str, from: &str, to: &str) -> Result<()> {
     let keys: Vec<String> = if from.ends_with('/') {
         let all = list_all(client, bucket, from).await?;
-        all.into_iter().map(|(k, _)| k).collect()
+        all.into_iter().map(|(k, ..)| k).collect()
     } else {
         vec![from.to_string()]
     };

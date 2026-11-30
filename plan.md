@@ -55,7 +55,7 @@ Tandai `[x]` saat selesai. Prioritas 1 selesai di cabang `feat/priority-1`.
   transfer, dan "Retry failed" untuk berkas yang gagal (daftarnya sudah ada di
   `Outcome::failed`).
 
-- [ ] **Lewati berkas yang tidak berubah** (S)
+- [x] **Lewati berkas yang tidak berubah** (S)
   Di dialog konflik, tambah pilihan "Skip if same size and newer" selain
   overwrite / skip. Dasar untuk fitur sinkronisasi di bawah.
 

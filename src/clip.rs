@@ -132,9 +132,9 @@ pub async fn plan(clip: &Clip, target: &Target) -> Result<Plan> {
         let found = if item.is_dir {
             clip.client.list_all(&clip.bucket, &item.key).await?
         } else {
-            vec![(item.key.clone(), item.size)]
+            vec![(item.key.clone(), item.size, item.modified)]
         };
-        for (key, size) in found {
+        for (key, size, _) in found {
             let to = dest_key(item, &key, &target.prefix);
             files.push((key, to, size));
         }
@@ -438,7 +438,7 @@ async fn clip_round_trip() {
         .await
         .unwrap()
         .into_iter()
-        .map(|(k, _)| k)
+        .map(|(k, ..)| k)
         .collect();
     one.delete_keys("", &all).await.unwrap();
 }
