@@ -19,10 +19,13 @@ through jump hosts, and for FTP and FTPS servers, written in Rust with a
   there.
 - Upload files, with multipart upload for files larger than 32 MiB.
 - Download files and whole folders.
-- Image preview: double-click a PNG, JPEG, GIF, BMP, WebP or ICO file.
+- Image preview: double-click a PNG, JPEG, GIF, BMP, WebP, ICO or SVG file.
+  Previous / Next (or the arrow keys) step through the folder's images.
 - Text editor: double-click a text file, on the server or in the local pane,
   to edit it in a pop-up with line numbers. Ctrl+S saves, Ctrl+F finds text (F3 next, Shift+F3
-  previous), Esc closes.
+  previous), Esc closes. Files over 2 MB open read only, showing their first
+  2 MB; only that part is downloaded. SVG files open as text with "Edit as
+  Text" in the right-click menu.
 - Right-click menu on the file list: open, preview, download, copy the path or
   the `s3://` URI to the clipboard.
 - Copy, cut and paste files and folders (Ctrl+C, Ctrl+X, Ctrl+V, the
@@ -39,7 +42,9 @@ through jump hosts, and for FTP and FTPS servers, written in Rust with a
 - Create folders. Rename files and folders.
 - Keyboard: F5 refresh, Backspace up, Enter open, Delete delete, F2 rename,
   Ctrl+C / Ctrl+X / Ctrl+V copy, cut and paste. They act on the list clicked
-  last, the server list or the local pane.
+  last, the server list or the local pane. Ctrl+H shows or hides hidden files.
+- Hidden files (names starting with a dot) are shown dimmed. The eye button,
+  or Ctrl+H, leaves them out of both lists; the choice is remembered.
 - Delete files and folders, always after a confirmation.
 - Transfer progress in the status bar.
 
@@ -196,15 +201,18 @@ be entered again.
   batch continues and the status bar reports how many failed, with the first
   error.
 - **Cancel** in the status bar stops all running transfers. The file that was
-  in progress is removed again; files already transferred stay. On S3, the
-  parts of a cancelled large upload stay on the server until the bucket's
-  lifecycle rule for incomplete multipart uploads removes them.
+  in progress is removed again; files already transferred stay. On S3, a
+  cancelled large upload is aborted, so its parts do not stay on the server.
+  Only when the app quits before the abort is sent do they remain, until the
+  bucket's lifecycle rule for incomplete multipart uploads removes them.
+- S3 uploads get a `Content-Type` guessed from the file extension, so a
+  bucket that serves a static site sends `.html`, `.css` and images correctly.
 - **Rename** is in the right-click menu. It refuses a name that is already
   taken. S3 has no rename: every object is copied to its new key and the old
   one deleted, so renaming a large folder takes one request per object, and
   objects over 5 GB cannot be renamed.
-- The editor opens UTF-8 text files up to 2 MB; binary and larger files are
-  refused with a message. **Save** asks first, then overwrites the file itself
+- The editor opens UTF-8 text files. Binary files are refused with a
+  message; files over 2 MB open read only with their first 2 MB. **Save** asks first, then overwrites the file itself
   (on a server: uploads it again), and warns when the file changed since it
   was opened. Line endings (LF or CRLF) are kept. A local file that cannot be
   written opens read-only.
@@ -249,17 +257,26 @@ the window stays responsive during transfers.
 ## Releasing
 
 Pushing a tag that starts with `v` runs `.github/workflows/release.yml`. It
-builds the Linux and Windows binaries and attaches them to a GitHub release
-for that tag:
+builds the Linux, Windows and macOS binaries and attaches them to a GitHub
+release for that tag:
 
 ```sh
 git tag v0.1.0
 git push origin v0.1.0
 ```
 
-The release gets `filestasher-<tag>-linux-x86_64.tar.gz` and
-`filestasher-<tag>-windows-x86_64.zip`. Keep the tag in step with `version` in
-`Cargo.toml`.
+The release gets `filestasher-<tag>-linux-x86_64.tar.gz`,
+`filestasher-<tag>-windows-x86_64.zip`, and
+`filestasher-<tag>-macos-aarch64.tar.gz` (Apple silicon) and
+`filestasher-<tag>-macos-x86_64.tar.gz` (Intel). Keep the tag in step with
+`version` in `Cargo.toml`.
+
+The macOS binaries are not signed or notarized. After unpacking, remove the
+quarantine flag once, or macOS refuses to open the file:
+
+```sh
+xattr -d com.apple.quarantine filestasher
+```
 
 ## Tests
 

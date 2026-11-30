@@ -26,6 +26,13 @@ const MAX_PARTS: u64 = 10_000;
 /// Entries fetched per listing request.
 const PAGE_SIZE: i32 = 1000;
 
+/// A file found by a recursive listing: (key, size, modified). Folders, on
+/// the servers that have them, come with size 0 and no time.
+pub type Listed = (String, u64, Option<i64>);
+
+/// Size and modification time (Unix seconds) of one file.
+pub type Stat = (u64, Option<i64>);
+
 /// Called with the number of bytes just transferred.
 pub type Progress<'a> = &'a (dyn Fn(u64) + Send + Sync);
 
@@ -187,8 +194,8 @@ pub async fn list_page(
     Ok(Page { entries: out, next })
 }
 
-/// Every object under `prefix`, as (key, size).
-pub async fn list_all(client: &Client, bucket: &str, prefix: &str) -> Result<Vec<(String, u64)>> {
+/// Every object under `prefix`, as (key, size, modified).
+pub async fn list_all(client: &Client, bucket: &str, prefix: &str) -> Result<Vec<Listed>> {
     let mut out = Vec::new();
     let mut pages = client
         .list_objects_v2()
@@ -200,7 +207,11 @@ pub async fn list_all(client: &Client, bucket: &str, prefix: &str) -> Result<Vec
         let page = page.map_err(|e| sdk_err("list objects", e))?;
         for obj in page.contents() {
             if let Some(key) = obj.key() {
-                out.push((key.to_string(), obj.size().unwrap_or(0).max(0) as u64));
+                out.push((
+                    key.to_string(),
+                    obj.size().unwrap_or(0).max(0) as u64,
+                    obj.last_modified().map(|d| d.secs()),
+                ));
             }
         }
     }
@@ -214,6 +225,47 @@ pub async fn object_exists(client: &Client, bucket: &str, key: &str) -> Result<b
         Err(e) if e.as_service_error().is_some_and(|s| s.is_not_found()) => Ok(false),
         Err(e) => Err(sdk_err(&format!("check {key}"), e)),
     }
+}
+
+/// Size and modification time of the object at `key`, if there is one.
+pub async fn stat(client: &Client, bucket: &str, key: &str) -> Result<Option<Stat>> {
+    match client.head_object().bucket(bucket).key(key).send().await {
+        Ok(o) => Ok(Some((
+            o.content_length().unwrap_or(0).max(0) as u64,
+            o.last_modified().map(|d| d.secs()),
+        ))),
+        Err(e) if e.as_service_error().is_some_and(|s| s.is_not_found()) => Ok(None),
+        Err(e) => Err(sdk_err(&format!("check {key}"), e)),
+    }
+}
+
+/// Reads at most the first `limit` bytes of an object.
+pub async fn get_head(client: &Client, bucket: &str, key: &str, limit: u64) -> Result<Vec<u8>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let resp = client
+        .get_object()
+        .bucket(bucket)
+        .key(key)
+        .range(format!("bytes=0-{}", limit - 1))
+        .send()
+        .await
+        .map_err(|e| sdk_err(&format!("download {key}"), e))?;
+    // A server that ignores the range sends the whole object: stop reading
+    // at the limit anyway.
+    let mut out = Vec::new();
+    let mut body = resp.body;
+    while (out.len() as u64) < limit
+        && let Some(chunk) = body
+            .try_next()
+            .await
+            .with_context(|| format!("download {key}"))?
+    {
+        out.extend_from_slice(&chunk);
+    }
+    out.truncate(limit as usize);
+    Ok(out)
 }
 
 /// Reads a whole object into memory.
@@ -289,6 +341,7 @@ pub async fn upload_file(
             .put_object()
             .bucket(bucket)
             .key(key)
+            .content_type(content_type(key))
             .body(body)
             .send()
             .await
@@ -301,6 +354,7 @@ pub async fn upload_file(
         .create_multipart_upload()
         .bucket(bucket)
         .key(key)
+        .content_type(content_type(key))
         .send()
         .await
         .map_err(|e| sdk_err(&format!("upload {key}"), e))?
@@ -308,34 +362,67 @@ pub async fn upload_file(
         .context("server returned no upload id")?
         .to_string();
 
-    match upload_parts(client, bucket, key, src, size, &upload_id, progress).await {
-        Ok(parts) => {
-            client
-                .complete_multipart_upload()
-                .bucket(bucket)
-                .key(key)
-                .upload_id(&upload_id)
-                .multipart_upload(
-                    CompletedMultipartUpload::builder()
-                        .set_parts(Some(parts))
-                        .build(),
-                )
-                .send()
-                .await
-                .map_err(|e| sdk_err(&format!("upload {key}"), e))?;
-            Ok(())
-        }
-        Err(e) => {
-            // Best effort: free the parts already stored on the server.
-            let _ = client
-                .abort_multipart_upload()
-                .bucket(bucket)
-                .key(key)
-                .upload_id(&upload_id)
-                .send()
-                .await;
-            Err(e)
-        }
+    // Frees the parts stored so far unless the upload completes, whether it
+    // fails or is cancelled by dropping this future.
+    let mut guard = AbortOnDrop {
+        client: client.clone(),
+        bucket: bucket.to_string(),
+        key: key.to_string(),
+        upload_id: Some(upload_id.clone()),
+    };
+    let parts = upload_parts(client, bucket, key, src, size, &upload_id, progress).await?;
+    client
+        .complete_multipart_upload()
+        .bucket(bucket)
+        .key(key)
+        .upload_id(&upload_id)
+        .multipart_upload(
+            CompletedMultipartUpload::builder()
+                .set_parts(Some(parts))
+                .build(),
+        )
+        .send()
+        .await
+        .map_err(|e| sdk_err(&format!("upload {key}"), e))?;
+    guard.upload_id = None;
+    Ok(())
+}
+
+/// MIME type for `key`, guessed from its extension, so browsers and static
+/// sites serve the object correctly instead of as a download.
+fn content_type(key: &str) -> String {
+    mime_guess::from_path(key)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_string()
+}
+
+/// Aborts a multipart upload when dropped while `upload_id` is still set.
+struct AbortOnDrop {
+    client: Client,
+    bucket: String,
+    key: String,
+    upload_id: Option<String>,
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        let Some(upload_id) = self.upload_id.take() else {
+            return;
+        };
+        // Drop cannot await: abort in the background, best effort.
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let request = self
+            .client
+            .abort_multipart_upload()
+            .bucket(&self.bucket)
+            .key(&self.key)
+            .upload_id(upload_id);
+        rt.spawn(async move {
+            let _ = request.send().await;
+        });
     }
 }
 
@@ -456,7 +543,7 @@ pub async fn copy_object(
 pub async fn rename(client: &Client, bucket: &str, from: &str, to: &str) -> Result<()> {
     let keys: Vec<String> = if from.ends_with('/') {
         let all = list_all(client, bucket, from).await?;
-        all.into_iter().map(|(k, _)| k).collect()
+        all.into_iter().map(|(k, ..)| k).collect()
     } else {
         vec![from.to_string()]
     };
@@ -582,5 +669,18 @@ mod tests {
         assert!(url.contains("X-Amz-Expires=3600"), "{url}");
         assert!(url.contains("X-Amz-Signature="), "{url}");
         assert!(!url.contains("sk"), "{url}");
+    }
+
+    #[test]
+    fn content_type_follows_the_extension() {
+        assert_eq!(content_type("site/index.html"), "text/html");
+        assert_eq!(content_type("a/b/style.CSS"), "text/css");
+        assert_eq!(content_type("photo.jpg"), "image/jpeg");
+        assert_eq!(content_type("app.js"), "text/javascript");
+        assert_eq!(content_type("no-extension"), "application/octet-stream");
+        assert_eq!(
+            content_type("folder.d/blob.unknownext"),
+            "application/octet-stream"
+        );
     }
 }

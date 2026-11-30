@@ -28,8 +28,8 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use config::{Config, Protocol, ServerProfile};
 use remote::Remote;
-use s3::{Entry, Page};
-use util::{format_size, format_time, is_image, parent_prefix, safe_join};
+use s3::{Entry, Page, Stat};
+use util::{format_size, format_time, is_image, is_svg, parent_prefix, safe_join};
 
 slint::include_modules!();
 
@@ -77,6 +77,16 @@ impl Tab {
         !self.prefix.is_empty() || (self.bucket.is_some() && !self.pinned_bucket)
     }
 
+    /// Never keep a selection the user can no longer see.
+    fn drop_unseen_selection(&mut self, hide_hidden: bool) {
+        let needle = self.needle();
+        for (e, sel) in self.entries.iter().zip(self.selected.iter_mut()) {
+            if *sel && !shown(&e.name, &needle, hide_hidden) {
+                *sel = false;
+            }
+        }
+    }
+
     fn selected_entries(&self) -> Vec<Entry> {
         self.entries
             .iter()
@@ -104,6 +114,37 @@ struct TransferFile {
     size: u64,
     /// The destination already has this file.
     exists: bool,
+    /// The destination's copy has the same size and is at least as new, so
+    /// it is most likely the same file. Never set when `exists` is not.
+    unchanged: bool,
+}
+
+/// Whether a destination file with `dest` metadata most likely already holds
+/// `src`: same size, and written no earlier. A missing time counts as changed.
+// ponytail: FTP listings give times in the server's zone, without saying
+// which, so on a server ahead of UTC an FTP copy looks newer than it is. Use
+// MDTM (always UTC) for the compared files if that bites.
+fn is_unchanged(src: Stat, dest: Stat) -> bool {
+    src.0 == dest.0 && matches!((src.1, dest.1), (Some(s), Some(d)) if d >= s)
+}
+
+/// Names starting with a dot are hidden by convention.
+fn is_hidden(name: &str) -> bool {
+    name.starts_with('.')
+}
+
+/// Whether a list shows `name`: it contains `needle` (lower case, empty for
+/// no search), and it is not hidden while hidden files are left out.
+fn shown(name: &str, needle: &str, hide_hidden: bool) -> bool {
+    !(hide_hidden && is_hidden(name)) && (needle.is_empty() || name.to_lowercase().contains(needle))
+}
+
+/// Modification time of local metadata, in Unix seconds.
+fn local_mtime(meta: &std::fs::Metadata) -> Option<i64> {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
 }
 
 enum TransferKind {
@@ -153,7 +194,19 @@ impl Transfer {
         if names.len() > 5 {
             text.push_str(&format!("\n  … and {} more", names.len() - 5));
         }
+        let unchanged = self.unchanged_count();
+        if unchanged > 0 {
+            text.push_str(&format!(
+                "\n\n{unchanged} of them have the same size and are not older than \
+                 the file being transferred. Skip unchanged leaves those alone and \
+                 overwrites the rest."
+            ));
+        }
         text
+    }
+
+    fn unchanged_count(&self) -> usize {
+        self.files.iter().filter(|f| f.unchanged).count()
     }
 
     /// Transfers every file, in order. A file that fails is skipped and
@@ -201,10 +254,8 @@ impl Transfer {
                 let _ = tokio::fs::remove_file(&f.local).await;
             }
             // S3 replaces an object only when its upload completes, so the
-            // key still holds the old object, if any, and must stay.
-            // ponytail: the parts of a cancelled S3 multipart upload stay on
-            // the server until a bucket lifecycle rule or an abort removes
-            // them. Abort here when that storage starts to matter.
+            // key still holds the old object, if any, and must stay. The
+            // parts of a multipart upload are aborted by `s3::upload_file`.
             TransferKind::Upload { .. } if matches!(self.client, Remote::S3(_)) => {}
             // SFTP and FTP write in place: a half-written file is left.
             TransferKind::Upload { .. } => {
@@ -257,6 +308,20 @@ enum PreviewSource {
         key: String,
     },
     Local(PathBuf),
+}
+
+/// An image the preview shows, or can step to.
+#[derive(Clone)]
+struct PreviewItem {
+    name: String,
+    size: u64,
+    source: PreviewSource,
+}
+
+/// A decoded preview. SVG becomes an image only on the UI thread.
+enum Decoded {
+    Pixels(slint::SharedPixelBuffer<slint::Rgba8Pixel>, u32, u32),
+    Svg(Vec<u8>),
 }
 
 /// The text file open in the editor.
@@ -321,6 +386,9 @@ impl NameMode {
 #[derive(Default)]
 struct State {
     config: Config,
+    /// The config file was read, or did not exist yet. When it could not be
+    /// parsed, view settings are not written over it.
+    config_loaded: bool,
     config_path: PathBuf,
     tabs: Vec<Tab>,
     active: Option<usize>,
@@ -334,6 +402,10 @@ struct State {
     global_status: String,
     /// Bumped per preview; results of older previews are dropped.
     preview_generation: u64,
+    /// The images of the folder the preview was opened in, in list order,
+    /// and the one on screen.
+    preview_items: Vec<PreviewItem>,
+    preview_pos: usize,
     /// Order of every tab's listing.
     sort: SortOrder,
     /// Transfer waiting for the answer to the overwrite question.
@@ -657,10 +729,11 @@ impl App {
             let mut visible = Vec::new();
             let mut rows = Vec::new();
             let mut info = String::new();
+            let hide = st.config.hide_hidden;
             if let Some(t) = st.active_tab() {
                 let lowered = t.needle();
                 for (i, (e, sel)) in t.entries.iter().zip(&t.selected).enumerate() {
-                    if lowered.is_empty() || e.name.to_lowercase().contains(&lowered) {
+                    if shown(&e.name, &lowered, hide) {
                         visible.push(i);
                         rows.push(file_row(e, t.bucket.is_some(), *sel));
                     }
@@ -700,20 +773,39 @@ impl App {
     fn search_changed(&self, text: &str) {
         {
             let mut st = self.state.borrow_mut();
+            let hide = st.config.hide_hidden;
             let Some(t) = st.active_tab_mut() else { return };
             t.filter = text.to_string();
-            // Never keep a selection the user can no longer see.
-            let needle = t.needle();
-            if !needle.is_empty() {
-                for (e, sel) in t.entries.iter().zip(t.selected.iter_mut()) {
-                    if *sel && !e.name.to_lowercase().contains(&needle) {
-                        *sel = false;
-                    }
-                }
-            }
+            t.drop_unseen_selection(hide);
         }
         self.sync_view();
         self.continue_search();
+    }
+
+    /// Ctrl+H: shows or leaves out hidden files in both lists, and remembers
+    /// the choice.
+    fn toggle_hidden(&self) {
+        let saved = {
+            let mut st = self.state.borrow_mut();
+            st.config.hide_hidden = !st.config.hide_hidden;
+            let hide = st.config.hide_hidden;
+            for t in &mut st.tabs {
+                t.drop_unseen_selection(hide);
+            }
+            if st.config_loaded {
+                st.config.save_to(&st.config_path)
+            } else {
+                Ok(())
+            }
+        };
+        self.ui()
+            .set_show_hidden(!self.state.borrow().config.hide_hidden);
+        self.sync_view();
+        self.local_load();
+        // The lists follow the choice even when it cannot be remembered.
+        if let Err(e) = saved {
+            self.notify(format!("Could not save the setting: {e:#}"));
+        }
     }
 
     /// Loads the next page when the active tab has a search and more pages.
@@ -1378,38 +1470,139 @@ impl App {
         self.notify(format!("Copied {count} path(s) to the clipboard."));
     }
 
-    /// Opens the preview overlay and loads the image in the background.
-    fn preview(&self, name: String, size: u64, source: PreviewSource) {
-        if size > MAX_PREVIEW_BYTES {
-            return self.notify(format!(
-                "{name} is too large to preview ({}).",
-                format_size(size)
-            ));
+    /// Previews the image at `index` of the active tab's entries; the
+    /// other images on screen can be stepped to.
+    fn preview_remote(&self, index: usize) {
+        let (items, pos) = {
+            let st = self.state.borrow();
+            let Some(t) = st.active_tab() else { return };
+            let Some(bucket) = &t.bucket else { return };
+            let images = st
+                .visible
+                .iter()
+                .map(|&i| (i, &t.entries[i]))
+                .filter(|(_, e)| !e.is_dir && is_image(&e.name))
+                .map(|(i, e)| {
+                    let item = PreviewItem {
+                        name: e.name.clone(),
+                        size: e.size,
+                        source: PreviewSource::Remote {
+                            client: t.client.clone(),
+                            bucket: bucket.clone(),
+                            key: e.key.clone(),
+                        },
+                    };
+                    (i, item)
+                });
+            preview_list(images, index)
+        };
+        self.open_preview(items, pos);
+    }
+
+    /// Like [`App::preview_remote`], for the local pane.
+    fn preview_local(&self, index: usize) {
+        let (items, pos) = {
+            let st = self.state.borrow();
+            let images = st
+                .local_entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| !e.is_dir && is_image(&e.name))
+                .map(|(i, e)| {
+                    let item = PreviewItem {
+                        name: e.name.clone(),
+                        size: e.size,
+                        source: PreviewSource::Local(e.path.clone()),
+                    };
+                    (i, item)
+                });
+            preview_list(images, index)
+        };
+        self.open_preview(items, pos);
+    }
+
+    fn open_preview(&self, items: Vec<PreviewItem>, pos: usize) {
+        if items.is_empty() {
+            return;
         }
-        let generation = {
+        {
             let mut st = self.state.borrow_mut();
+            st.preview_items = items;
+            st.preview_pos = pos;
+        }
+        self.show_preview();
+    }
+
+    /// Previous (-1) or next (1) image of the folder.
+    fn preview_step(&self, delta: i32) {
+        {
+            let mut st = self.state.borrow_mut();
+            let next = st.preview_pos as i64 + i64::from(delta);
+            if next < 0 || next >= st.preview_items.len() as i64 {
+                return;
+            }
+            st.preview_pos = next as usize;
+        }
+        self.show_preview();
+    }
+
+    /// Opens the preview overlay on the current item and loads the image in
+    /// the background.
+    fn show_preview(&self) {
+        let (item, pos, count, generation) = {
+            let mut st = self.state.borrow_mut();
+            let Some(item) = st.preview_items.get(st.preview_pos).cloned() else {
+                return;
+            };
             st.preview_generation += 1;
-            st.preview_generation
+            (
+                item,
+                st.preview_pos,
+                st.preview_items.len(),
+                st.preview_generation,
+            )
+        };
+        let PreviewItem { name, size, source } = item;
+        // "3 of 12 · " when there is more than one image.
+        let place = if count > 1 {
+            format!("{} of {count} · ", pos + 1)
+        } else {
+            String::new()
         };
         let ui = self.ui();
-        ui.set_preview_title(name.into());
-        ui.set_preview_info(SharedString::new());
-        ui.set_preview_message("Loading…".into());
+        ui.set_preview_title(name.as_str().into());
+        ui.set_preview_info(format!("{place}{}", format_size(size)).into());
         ui.set_preview_image(slint::Image::default());
+        ui.set_preview_has_prev(pos > 0);
+        ui.set_preview_has_next(pos + 1 < count);
         ui.set_preview_open(true);
+        if size > MAX_PREVIEW_BYTES {
+            ui.set_preview_message("Too large to preview.".into());
+            return;
+        }
+        ui.set_preview_message("Loading…".into());
         self.rt.spawn(async move {
-            let result = load_preview(source).await;
+            let result = load_preview(&name, source).await;
             on_ui(move |app| {
                 let ui = app.ui();
                 // Closed, or replaced by a newer preview.
                 if app.state.borrow().preview_generation != generation || !ui.get_preview_open() {
                     return;
                 }
-                match result {
-                    Ok((pixels, width, height)) => {
-                        ui.set_preview_image(slint::Image::from_rgba8(pixels));
+                let image = result.and_then(|decoded| match decoded {
+                    Decoded::Pixels(pixels, w, h) => Ok((slint::Image::from_rgba8(pixels), w, h)),
+                    Decoded::Svg(bytes) => slint::Image::load_from_svg_data(&bytes)
+                        .map(|img| {
+                            let s = img.size();
+                            (img, s.width, s.height)
+                        })
+                        .map_err(|_| anyhow::anyhow!("not a valid SVG drawing")),
+                });
+                match image {
+                    Ok((image, width, height)) => {
+                        ui.set_preview_image(image);
                         ui.set_preview_info(
-                            format!("{width} × {height} · {}", format_size(size)).into(),
+                            format!("{place}{width} × {height} · {}", format_size(size)).into(),
                         );
                         ui.set_preview_message(SharedString::new());
                     }
@@ -1423,23 +1616,28 @@ impl App {
 
     /// Opens a text file in the editor. Anything else is refused with a
     /// message in the status bar.
+    /// A file larger than [`editor::MAX_BYTES`] opens read only, showing
+    /// the whole lines of its start.
     fn open_editor(&self, name: String, size: u64, source: PreviewSource) {
-        if size > editor::MAX_BYTES {
-            return self.notify(format!(
-                "{name} is larger than 2 MB and cannot be opened in the editor."
-            ));
-        }
+        let partial = size > editor::MAX_BYTES;
         self.notify(format!("Opening {name}…"));
         self.rt.spawn(async move {
-            let bytes = read_source(&source).await;
-            let read_only = match &source {
-                // Opening for writing changes nothing and answers the question.
-                PreviewSource::Local(path) => {
-                    std::fs::OpenOptions::new().write(true).open(path).is_err()
-                }
-                // ponytail: a server only says so when the save fails.
-                PreviewSource::Remote { .. } => false,
+            let bytes = if partial {
+                read_source_head(&source, editor::MAX_BYTES)
+                    .await
+                    .map(editor::whole_lines)
+            } else {
+                read_source(&source).await
             };
+            let read_only = partial
+                || match &source {
+                    // Opening for writing changes nothing and answers the question.
+                    PreviewSource::Local(path) => {
+                        std::fs::OpenOptions::new().write(true).open(path).is_err()
+                    }
+                    // ponytail: a server only says so when the save fails.
+                    PreviewSource::Remote { .. } => false,
+                };
             on_ui(move |app| {
                 let bytes = match bytes {
                     Ok(bytes) => bytes,
@@ -1465,7 +1663,18 @@ impl App {
                 ui.set_editor_lines(editor::line_numbers(lines).into());
                 ui.set_editor_dirty(false);
                 ui.set_editor_read_only(read_only);
-                ui.set_editor_message(if read_only { "Read only" } else { "" }.into());
+                let message = if partial {
+                    format!(
+                        "Read only · first {} of {} shown",
+                        format_size(bytes.len() as u64),
+                        format_size(size)
+                    )
+                } else if read_only {
+                    "Read only".to_string()
+                } else {
+                    String::new()
+                };
+                ui.set_editor_message(message.into());
                 app.state.borrow_mut().editor = Some(Editor {
                     name: name.clone(),
                     source,
@@ -1597,14 +1806,14 @@ impl App {
                     .map(|b| (t.client.clone(), b.clone(), entry.clone()));
                 drop(st);
                 if let Some((client, bucket, entry)) = target {
-                    let source = PreviewSource::Remote {
-                        client,
-                        bucket,
-                        key: entry.key,
-                    };
                     if is_image(&entry.name) {
-                        self.preview(entry.name, entry.size, source);
+                        self.preview_remote(index);
                     } else {
+                        let source = PreviewSource::Remote {
+                            client,
+                            bucket,
+                            key: entry.key,
+                        };
                         self.open_editor(entry.name, entry.size, source);
                     }
                 }
@@ -1708,36 +1917,43 @@ impl App {
             Err(e) => return self.set_status(tab_id, format!("Error: {e:#}")),
         };
         if !plan.files.iter().any(|f| f.exists) {
-            return self.run_transfer(plan, 0);
+            return self.run_transfer(plan, 0, "");
         }
         let text = plan.conflict_text();
+        let unchanged = plan.unchanged_count() > 0;
         self.state.borrow_mut().pending_transfer = Some(plan);
         let ui = self.ui();
         ui.set_conflict_text(text.into());
+        ui.set_conflict_can_skip_unchanged(unchanged);
         ui.set_conflict_open(true);
     }
 
     /// Answer to the overwrite question: 0 overwrite, 1 skip existing files,
-    /// anything else cancels.
+    /// 3 skip unchanged files, anything else cancels.
     fn conflict_choice(&self, choice: i32) {
         let Some(mut plan) = self.state.borrow_mut().pending_transfer.take() else {
             return;
         };
-        let mut skipped = 0;
-        match choice {
-            0 => {}
+        let before = plan.files.len();
+        let why = match choice {
+            0 => "",
             1 => {
-                let before = plan.files.len();
                 plan.files.retain(|f| !f.exists);
-                skipped = before - plan.files.len();
+                "existing"
+            }
+            3 => {
+                plan.files.retain(|f| !f.unchanged);
+                "unchanged"
             }
             _ => return self.set_status(plan.tab_id, "Cancelled, nothing was transferred.".into()),
-        }
-        self.run_transfer(plan, skipped);
+        };
+        let skipped = before - plan.files.len();
+        self.run_transfer(plan, skipped, why);
     }
 
-    /// `skipped_existing` is only reported in the final status.
-    fn run_transfer(&self, plan: Transfer, skipped_existing: usize) {
+    /// `skipped` files, left out because they are `why`, are only reported
+    /// in the final status.
+    fn run_transfer(&self, plan: Transfer, skipped: usize, why: &'static str) {
         self.rt.spawn(async move {
             let out = plan.run().await;
             on_ui(move |app| {
@@ -1748,8 +1964,8 @@ impl App {
                     TransferKind::Upload { .. } => format!("Uploaded {} file(s)", out.done),
                 };
                 msg.push_str(&out.summary(plan.files.len()));
-                if skipped_existing > 0 {
-                    msg.push_str(&format!(", skipped {skipped_existing} existing"));
+                if skipped > 0 {
+                    msg.push_str(&format!(", skipped {skipped} {why}"));
                 }
                 if plan.skipped_unsafe > 0 {
                     msg.push_str(&format!(
@@ -1790,7 +2006,8 @@ impl App {
                 name: e.name.as_str().into(),
                 is_dir: e.is_dir,
                 is_image: !e.is_dir && is_image(&e.name),
-                is_hidden: e.name.starts_with('.'),
+                is_svg: !e.is_dir && is_svg(&e.name),
+                is_hidden: is_hidden(&e.name),
                 size: if e.is_dir {
                     SharedString::new()
                 } else {
@@ -1811,13 +2028,25 @@ impl App {
     /// Like [`App::local_load`]; `status` replaces the item count, to keep
     /// the result of the operation that caused the reload.
     fn local_load_with_status(&self, status: Option<String>) {
-        let (dir, generation) = {
+        let (dir, generation, hide) = {
             let mut st = self.state.borrow_mut();
             st.local_generation += 1;
-            (st.local_dir.clone(), st.local_generation)
+            (
+                st.local_dir.clone(),
+                st.local_generation,
+                st.config.hide_hidden,
+            )
         };
         self.rt.spawn_blocking(move || {
-            let result = read_local_dir(&dir);
+            // (entries, how many hidden ones were left out)
+            let result = read_local_dir(&dir).map(|mut entries| {
+                let before = entries.len();
+                if hide {
+                    entries.retain(|e| !is_hidden(&e.name));
+                }
+                let left_out = before - entries.len();
+                (entries, left_out)
+            });
             on_ui(move |app| {
                 {
                     let mut st = app.state.borrow_mut();
@@ -1825,9 +2054,14 @@ impl App {
                         return;
                     }
                     match result {
-                        Ok(entries) => {
-                            st.local_status =
-                                status.unwrap_or_else(|| format!("{} item(s)", entries.len()));
+                        Ok((entries, left_out)) => {
+                            st.local_status = status.unwrap_or_else(|| {
+                                let mut s = format!("{} item(s)", entries.len());
+                                if left_out > 0 {
+                                    s.push_str(&format!(", {left_out} hidden"));
+                                }
+                                s
+                            });
                             st.local_selected = vec![false; entries.len()];
                             st.local_entries = entries;
                             let st = &mut *st;
@@ -1943,8 +2177,43 @@ impl App {
         if entry.is_dir {
             self.local_open_dir(entry.path);
         } else if is_image(&entry.name) {
-            self.preview(entry.name, entry.size, PreviewSource::Local(entry.path));
+            self.preview_local(index);
         } else {
+            self.open_editor(entry.name, entry.size, PreviewSource::Local(entry.path));
+        }
+    }
+
+    /// "Edit as Text" on a server file.
+    fn row_edit(&self, row: usize) {
+        let Some(index) = self.entry_index(row) else {
+            return;
+        };
+        let target = {
+            let st = self.state.borrow();
+            let Some(t) = st.active_tab() else { return };
+            match (&t.bucket, t.entries.get(index)) {
+                (Some(bucket), Some(e)) if !e.is_dir => Some((
+                    e.name.clone(),
+                    e.size,
+                    PreviewSource::Remote {
+                        client: t.client.clone(),
+                        bucket: bucket.clone(),
+                        key: e.key.clone(),
+                    },
+                )),
+                _ => None,
+            }
+        };
+        if let Some((name, size, source)) = target {
+            self.open_editor(name, size, source);
+        }
+    }
+
+    fn local_row_edit(&self, index: usize) {
+        let Some(entry) = self.state.borrow().local_entries.get(index).cloned() else {
+            return;
+        };
+        if !entry.is_dir {
             self.open_editor(entry.name, entry.size, PreviewSource::Local(entry.path));
         }
     }
@@ -2642,7 +2911,8 @@ fn file_row(e: &Entry, in_bucket: bool, selected: bool) -> FileEntry {
         name: e.name.as_str().into(),
         is_dir: e.is_dir,
         is_image: !e.is_dir && in_bucket && is_image(&e.name),
-        is_hidden: e.name.starts_with('.'),
+        is_svg: !e.is_dir && in_bucket && is_svg(&e.name),
+        is_hidden: is_hidden(&e.name),
         size: if e.is_dir {
             SharedString::new()
         } else {
@@ -2704,24 +2974,19 @@ fn read_local_dir(dir: &std::path::Path) -> Result<Vec<LocalEntry>> {
             path: item.path(),
             is_dir: meta.is_dir(),
             size: meta.len(),
-            modified: meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64),
+            modified: local_mtime(&meta),
         });
     }
     Ok(out)
 }
 
-/// Expands files and folders into (local path, object key, size). Folders are
-/// walked recursively; symlinked folders are not followed.
-fn collect_uploads(paths: &[PathBuf], prefix: &str) -> Result<Vec<(PathBuf, String, u64)>> {
-    fn walk(
-        path: &std::path::Path,
-        key: String,
-        out: &mut Vec<(PathBuf, String, u64)>,
-    ) -> Result<()> {
+/// A file to upload: (local path, object key, size and modification time).
+type Upload = (PathBuf, String, Stat);
+
+/// Expands files and folders into uploads. Folders are walked recursively;
+/// symlinked folders are not followed.
+fn collect_uploads(paths: &[PathBuf], prefix: &str) -> Result<Vec<Upload>> {
+    fn walk(path: &std::path::Path, key: String, out: &mut Vec<Upload>) -> Result<()> {
         if std::fs::symlink_metadata(path)?.is_dir() {
             for item in std::fs::read_dir(path)? {
                 let item = item?;
@@ -2734,7 +2999,7 @@ fn collect_uploads(paths: &[PathBuf], prefix: &str) -> Result<Vec<(PathBuf, Stri
         } else if let Ok(meta) = std::fs::metadata(path)
             && meta.is_file()
         {
-            out.push((path.to_path_buf(), key, meta.len()));
+            out.push((path.to_path_buf(), key, (meta.len(), local_mtime(&meta))));
         }
         Ok(())
     }
@@ -2774,22 +3039,26 @@ async fn plan_upload(
         .await??
     };
     // One request per top-level item: a listing for folders, a HEAD for files.
-    let mut existing = std::collections::HashSet::new();
+    let mut existing = std::collections::HashMap::new();
     for (key, is_dir) in tops {
         if is_dir {
             let under = client.list_all(&bucket, &format!("{key}/")).await?;
-            existing.extend(under.into_iter().map(|(k, _)| k));
-        } else if client.object_exists(&bucket, &key).await? {
-            existing.insert(key);
+            existing.extend(under.into_iter().map(|(k, size, t)| (k, (size, t))));
+        } else if let Some(stat) = client.stat(&bucket, &key).await? {
+            existing.insert(key, stat);
         }
     }
     let files = uploads
         .into_iter()
-        .map(|(local, key, size)| TransferFile {
-            exists: existing.contains(&key),
-            local,
-            key,
-            size,
+        .map(|(local, key, src)| {
+            let dest = existing.get(&key);
+            TransferFile {
+                exists: dest.is_some(),
+                unchanged: dest.is_some_and(|&d| is_unchanged(src, d)),
+                local,
+                key,
+                size: src.0,
+            }
         })
         .collect();
     Ok(Transfer {
@@ -2811,36 +3080,49 @@ async fn plan_download(
     items: &[Entry],
     dest: PathBuf,
 ) -> Result<Transfer> {
-    // (key, path relative to dest, size)
-    let mut found: Vec<(String, String, u64)> = Vec::new();
+    // (key, path relative to dest, size and modification time)
+    let mut found: Vec<(String, String, Stat)> = Vec::new();
     for item in items {
         if !item.is_dir {
-            found.push((item.key.clone(), item.name.clone(), item.size));
+            found.push((
+                item.key.clone(),
+                item.name.clone(),
+                (item.size, item.modified),
+            ));
             continue;
         }
-        for (key, size) in client.list_all(&bucket, &item.key).await? {
+        for (key, size, modified) in client.list_all(&bucket, &item.key).await? {
             // Folder marker objects have nothing to download.
             if key.ends_with('/') {
                 continue;
             }
             let rest = key.strip_prefix(&item.key).unwrap_or(&key);
-            found.push((key.clone(), format!("{}/{rest}", item.name), size));
+            found.push((
+                key.clone(),
+                format!("{}/{rest}", item.name),
+                (size, modified),
+            ));
         }
     }
     let base = dest.clone();
     let (files, skipped_unsafe) = tokio::task::spawn_blocking(move || {
         let mut files = Vec::new();
         let mut skipped = 0;
-        for (key, rel, size) in found {
-            match safe_join(&base, &rel) {
-                Some(local) => files.push(TransferFile {
-                    exists: local.exists(),
-                    local,
-                    key,
-                    size,
-                }),
-                None => skipped += 1,
-            }
+        for (key, rel, src) in found {
+            let Some(local) = safe_join(&base, &rel) else {
+                skipped += 1;
+                continue;
+            };
+            // Follows links, as writing the file will.
+            let dest = std::fs::metadata(&local).ok();
+            files.push(TransferFile {
+                exists: local.exists(),
+                unchanged: dest
+                    .is_some_and(|m| m.is_file() && is_unchanged(src, (m.len(), local_mtime(&m)))),
+                local,
+                key,
+                size: src.0,
+            });
         }
         (files, skipped)
     })
@@ -2887,6 +3169,27 @@ async fn read_source(source: &PreviewSource) -> Result<Vec<u8>> {
     })
 }
 
+/// At most the first `limit` bytes of the file.
+async fn read_source_head(source: &PreviewSource, limit: u64) -> Result<Vec<u8>> {
+    Ok(match source {
+        PreviewSource::Remote {
+            client,
+            bucket,
+            key,
+        } => client.get_head(bucket, key, limit).await?,
+        PreviewSource::Local(path) => {
+            use tokio::io::AsyncReadExt;
+            let mut out = Vec::new();
+            tokio::fs::File::open(path)
+                .await?
+                .take(limit)
+                .read_to_end(&mut out)
+                .await?;
+            out
+        }
+    })
+}
+
 /// Overwrites the file with `bytes`.
 async fn write_source(source: &PreviewSource, bytes: &[u8]) -> Result<()> {
     match source {
@@ -2905,10 +3208,11 @@ async fn write_source(source: &PreviewSource, bytes: &[u8]) -> Result<()> {
     }
 }
 
-async fn load_preview(
-    source: PreviewSource,
-) -> Result<(slint::SharedPixelBuffer<slint::Rgba8Pixel>, u32, u32)> {
+async fn load_preview(name: &str, source: PreviewSource) -> Result<Decoded> {
     let bytes = read_source(&source).await?;
+    if is_svg(name) {
+        return Ok(Decoded::Svg(bytes));
+    }
     tokio::task::spawn_blocking(move || {
         let img = image::load_from_memory(&bytes)?;
         let (width, height) = (img.width(), img.height());
@@ -2923,9 +3227,26 @@ async fn load_preview(
             rgba.width(),
             rgba.height(),
         );
-        Ok((pixels, width, height))
+        Ok(Decoded::Pixels(pixels, width, height))
     })
     .await?
+}
+
+/// The images of a list, each with its index in the list, collected for the
+/// preview, and the position of the one at `index` among them.
+fn preview_list(
+    images: impl Iterator<Item = (usize, PreviewItem)>,
+    index: usize,
+) -> (Vec<PreviewItem>, usize) {
+    let mut items = Vec::new();
+    let mut pos = 0;
+    for (i, item) in images {
+        if i == index {
+            pos = items.len();
+        }
+        items.push(item);
+    }
+    (items, pos)
 }
 
 fn main() -> Result<()> {
@@ -2946,6 +3267,7 @@ fn main() -> Result<()> {
                             .into();
                     }
                     state.config = cfg;
+                    state.config_loaded = true;
                 }
                 Err(e) => state.global_status = format!("Config error: {e:#}"),
             }
@@ -2954,6 +3276,7 @@ fn main() -> Result<()> {
         Err(e) => state.global_status = format!("Config error: {e:#}"),
     }
 
+    ui.set_show_hidden(!state.config.hide_hidden);
     let entries = Rc::new(VecModel::<FileEntry>::default());
     ui.set_editor_font(monospace_font().into());
     ui.set_entries(ModelRc::from(entries.clone()));
@@ -3012,6 +3335,7 @@ fn main() -> Result<()> {
     ui.on_refresh(|| with_app(|a| a.refresh()));
     ui.on_load_more(|| with_app(|a| a.load_more()));
     ui.on_search_changed(|text| with_app(|a| a.search_changed(&text)));
+    ui.on_toggle_hidden(|| with_app(|a| a.toggle_hidden()));
     ui.on_sort_by(|column| with_app(|a| a.sort_by(SortColumn::from_index(column))));
     ui.on_local_sort_by(|column| with_app(|a| a.local_sort_by(SortColumn::from_index(column))));
     ui.on_upload(|| with_app(|a| a.upload()));
@@ -3025,6 +3349,8 @@ fn main() -> Result<()> {
     ui.on_delete_selected(|| with_app(|a| a.ask_delete_selected()));
     ui.on_row_clicked(|i, toggle| with_app(|a| a.row_clicked(i as usize, toggle)));
     ui.on_row_activated(|i| with_app(|a| a.row_activated(i as usize)));
+    ui.on_row_edit(|i| with_app(|a| a.row_edit(i as usize)));
+    ui.on_preview_step(|delta| with_app(|a| a.preview_step(delta)));
     ui.on_copy_path(|as_uri| with_app(|a| a.copy_path(as_uri)));
     ui.on_row_context(|i| with_app(|a| a.row_context(i as usize)));
     ui.on_local_up(|| with_app(|a| a.local_up()));
@@ -3033,6 +3359,7 @@ fn main() -> Result<()> {
     ui.on_local_row_clicked(|i, toggle| with_app(|a| a.local_row_clicked(i as usize, toggle)));
     ui.on_local_row_context(|i| with_app(|a| a.local_row_context(i as usize)));
     ui.on_local_row_activated(|i| with_app(|a| a.local_row_activated(i as usize)));
+    ui.on_local_row_edit(|i| with_app(|a| a.local_row_edit(i as usize)));
     ui.on_drag_started(|from_local| with_app(|a| a.drag_started(from_local)));
     ui.on_dropped(|from_local| with_app(|a| a.dropped(from_local)));
     ui.on_conflict_choice(|choice| with_app(|a| a.conflict_choice(choice)));
@@ -3104,7 +3431,8 @@ mod tests {
         let mut uploads =
             collect_uploads(&[root.join("docs"), root.join("b.txt")], "base/").unwrap();
         uploads.sort_by(|a, b| a.1.cmp(&b.1));
-        let keys: Vec<(&str, u64)> = uploads.iter().map(|u| (u.1.as_str(), u.2)).collect();
+        assert!(uploads.iter().all(|u| u.2.1.is_some()));
+        let keys: Vec<(&str, u64)> = uploads.iter().map(|u| (u.1.as_str(), u.2.0)).collect();
         assert_eq!(
             keys,
             [
@@ -3117,11 +3445,12 @@ mod tests {
 
     #[test]
     fn conflict_question() {
-        let file = |key: &str, exists| TransferFile {
+        let file = |key: &str, exists, unchanged| TransferFile {
             local: PathBuf::from("/src").join(key),
             key: format!("base/{key}"),
             size: 1,
             exists,
+            unchanged,
         };
         let plan = Transfer {
             tab_id: 1,
@@ -3131,9 +3460,9 @@ mod tests {
                 prefix: "base/".into(),
             },
             files: vec![
-                file("a.txt", true),
-                file("d/b.txt", true),
-                file("c.txt", false),
+                file("a.txt", true, false),
+                file("d/b.txt", true, false),
+                file("c.txt", false, false),
             ],
             skipped_unsafe: 0,
         };
@@ -3141,6 +3470,81 @@ mod tests {
             plan.conflict_text(),
             "2 of 3 file(s) already exist in s3://bkt/base/:\n\n  a.txt\n  d/b.txt"
         );
+
+        let mut plan = plan;
+        plan.files[1].unchanged = true;
+        assert_eq!(plan.unchanged_count(), 1);
+        assert!(
+            plan.conflict_text().ends_with(
+                "\n\n1 of them have the same size and are not older than the file \
+                 being transferred. Skip unchanged leaves those alone and overwrites \
+                 the rest."
+            ),
+            "{}",
+            plan.conflict_text()
+        );
+    }
+
+    #[test]
+    fn preview_steps_through_the_images_of_a_list() {
+        let item = |name: &str| PreviewItem {
+            name: name.into(),
+            size: 1,
+            source: PreviewSource::Local(PathBuf::from(name)),
+        };
+        // Rows 0 and 2 are not images and were filtered out by the caller.
+        let images = [(1, item("a.png")), (3, item("b.svg")), (4, item("c.jpg"))];
+        let (items, pos) = preview_list(images.into_iter(), 3);
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["a.png", "b.svg", "c.jpg"]);
+        assert_eq!(pos, 1);
+    }
+
+    #[tokio::test]
+    async fn large_text_opens_with_its_first_whole_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.log");
+        // 3 MB of 100-byte lines.
+        let line = format!("{}\n", "x".repeat(99));
+        std::fs::write(&path, line.repeat(30_000)).unwrap();
+        let head = read_source_head(&PreviewSource::Local(path), editor::MAX_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(head.len() as u64, editor::MAX_BYTES);
+        let head = editor::whole_lines(head);
+        assert_eq!(head.len() % 100, 0);
+        assert!(editor::decode("big.log", head).is_ok());
+    }
+
+    #[test]
+    fn svg_drawings_load() {
+        let img = slint::Image::load_from_svg_data(include_bytes!("../ui/icons/eye.svg")).unwrap();
+        assert_eq!((img.size().width, img.size().height), (24, 24));
+        assert!(slint::Image::load_from_svg_data(b"not svg").is_err());
+    }
+
+    #[test]
+    fn hidden_files_and_search() {
+        assert!(shown(".env", "", false));
+        assert!(!shown(".env", "", true));
+        assert!(shown("Readme.md", "", true));
+        // The search is case-insensitive; the needle is already lower case.
+        assert!(shown("Readme.md", "read", true));
+        assert!(!shown("Readme.md", "env", false));
+        assert!(!shown(".env", "env", true));
+        assert!(shown(".env", "env", false));
+    }
+
+    #[test]
+    fn unchanged_means_same_size_and_not_older() {
+        assert!(is_unchanged((5, Some(100)), (5, Some(100))));
+        assert!(is_unchanged((5, Some(100)), (5, Some(200))));
+        // Older at the destination: the source may hold newer edits.
+        assert!(!is_unchanged((5, Some(200)), (5, Some(100))));
+        assert!(!is_unchanged((5, Some(100)), (6, Some(200))));
+        // Without both times nothing can be told.
+        assert!(!is_unchanged((5, None), (5, Some(200))));
+        assert!(!is_unchanged((5, Some(100)), (5, None)));
     }
 
     /// A failed file does not stop the batch, and Cancel removes the partial
@@ -3170,6 +3574,7 @@ mod tests {
             key: format!("{base}{name}"),
             size: 0,
             exists: false,
+            unchanged: false,
         };
         let plan = |kind, files| Transfer {
             tab_id: 1,

@@ -28,9 +28,15 @@ pub fn format_time(secs: i64) -> String {
 
 /// Whether the file name has an extension the preview can decode.
 pub fn is_image(name: &str) -> bool {
-    const EXTS: [&str; 7] = ["png", "jpg", "jpeg", "gif", "bmp", "webp", "ico"];
+    const EXTS: [&str; 8] = ["png", "jpg", "jpeg", "gif", "bmp", "webp", "ico", "svg"];
     name.rsplit_once('.')
         .is_some_and(|(_, ext)| EXTS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+/// Whether the file name is an SVG drawing: previewed, and editable as text.
+pub fn is_svg(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("svg"))
 }
 
 /// Parent of a folder prefix: `a/b/` -> `a/`, `a/` -> ``.
@@ -84,7 +90,9 @@ mod tests {
         assert!(is_image("dir.v2/x.webp"));
         assert!(!is_image("a.txt"));
         assert!(!is_image("png"));
-        assert!(!is_image("a.svg"));
+        assert!(is_image("logo.SVG"));
+        assert!(is_svg("logo.SVG"));
+        assert!(!is_svg("svg"));
     }
 
     #[test]

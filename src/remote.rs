@@ -10,7 +10,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::config::{Protocol, ServerProfile};
 use crate::ftp;
-use crate::s3::{self, Entry, Page, Progress};
+use crate::s3::{self, Entry, Listed, Page, Progress, Stat};
 use crate::sftp;
 
 #[derive(Clone)]
@@ -85,7 +85,7 @@ impl Remote {
         }
     }
 
-    pub async fn list_all(&self, bucket: &str, prefix: &str) -> Result<Vec<(String, u64)>> {
+    pub async fn list_all(&self, bucket: &str, prefix: &str) -> Result<Vec<Listed>> {
         match self {
             Remote::S3(c) => s3::list_all(c, bucket, prefix).await,
             Remote::Sftp(c) => c.list_all(prefix).await,
@@ -98,6 +98,24 @@ impl Remote {
             Remote::S3(c) => s3::object_exists(c, bucket, key).await,
             Remote::Sftp(c) => c.object_exists(key).await,
             Remote::Ftp(c) => c.object_exists(key).await,
+        }
+    }
+
+    /// Size and modification time of the file at `key`, if there is one.
+    pub async fn stat(&self, bucket: &str, key: &str) -> Result<Option<Stat>> {
+        match self {
+            Remote::S3(c) => s3::stat(c, bucket, key).await,
+            Remote::Sftp(c) => c.stat(key).await,
+            Remote::Ftp(c) => c.stat(key).await,
+        }
+    }
+
+    /// Reads at most the first `limit` bytes of a file.
+    pub async fn get_head(&self, bucket: &str, key: &str, limit: u64) -> Result<Vec<u8>> {
+        match self {
+            Remote::S3(c) => s3::get_head(c, bucket, key, limit).await,
+            Remote::Sftp(c) => c.get_head(key, limit).await,
+            Remote::Ftp(c) => c.get_head(key, limit).await,
         }
     }
 
@@ -179,7 +197,7 @@ impl Remote {
                     self.list_all(bucket, &item.key)
                         .await?
                         .into_iter()
-                        .map(|(k, _)| k),
+                        .map(|(k, ..)| k),
                 );
             } else {
                 keys.push(item.key.clone());

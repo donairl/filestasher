@@ -1,4 +1,5 @@
-# Builds Linux and Windows binaries and attaches them to a GitHub release.
+# Builds Linux, Windows and macOS binaries and attaches them to a GitHub
+# release.
 #
 # Release a version by pushing a tag:
 #   git tag v0.1.0
@@ -49,9 +50,19 @@ jobs:
           - name: windows-x86_64
             os: windows-latest
             binary: filestasher.exe
+          - name: macos-aarch64
+            os: macos-latest
+            binary: filestasher
+          # Cross-built on the Apple silicon runner, so its tests do not run.
+          - name: macos-x86_64
+            os: macos-latest
+            binary: filestasher
+            target: x86_64-apple-darwin
     env:
       # Lets the TLS backend build on Windows without NASM installed.
       AWS_LC_SYS_PREBUILT_NASM: "1"
+      # Empty for a build for the runner itself.
+      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v5
 
@@ -68,19 +79,21 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
+          if [ -n "$TARGET" ]; then rustup target add "$TARGET"; fi
 
       - name: Test
+        if: matrix.target == ''
         run: cargo test --release --locked
 
       - name: Build
-        run: cargo build --release --locked
+        run: cargo build --release --locked ${TARGET:+--target "$TARGET"}
 
       - name: Package
         id: package
         run: |
           dir="filestasher-$TAG-${{ matrix.name }}"
           mkdir "$dir"
-          cp "target/release/${{ matrix.binary }}" README.md "$dir/"
+          cp "target/${TARGET:+$TARGET/}release/${{ matrix.binary }}" README.md "$dir/"
           if [ "$RUNNER_OS" = "Windows" ]; then
             asset="$dir.zip"
             7z a "$asset" "$dir"

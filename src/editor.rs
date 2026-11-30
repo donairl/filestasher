@@ -122,6 +122,23 @@ pub fn decode(name: &str, bytes: Vec<u8>) -> Result<Doc, &'static str> {
     })
 }
 
+/// Cuts the start of a longer file so it ends cleanly: after the last whole
+/// line, or, with no line break at all, before a UTF-8 character split at
+/// the end.
+pub fn whole_lines(mut bytes: Vec<u8>) -> Vec<u8> {
+    match bytes.iter().rposition(|&b| b == b'\n') {
+        Some(i) => bytes.truncate(i + 1),
+        None => {
+            if let Err(e) = std::str::from_utf8(&bytes)
+                && e.error_len().is_none()
+            {
+                bytes.truncate(e.valid_up_to());
+            }
+        }
+    }
+    bytes
+}
+
 /// The bytes to write for the text in the editor.
 pub fn encode(text: &str, crlf: bool) -> Vec<u8> {
     if crlf {
@@ -168,6 +185,22 @@ pub fn find(text: &str, needle: &str, from: usize, forward: bool) -> Option<(usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn head_ends_at_a_whole_line() {
+        assert_eq!(whole_lines(b"one\ntwo\nthr".to_vec()), b"one\ntwo\n");
+        assert_eq!(whole_lines(b"one\n".to_vec()), b"one\n");
+        // No line break: only a character cut in half is dropped.
+        assert_eq!(
+            whole_lines("abc\u{e9}".as_bytes().to_vec()),
+            "abc\u{e9}".as_bytes()
+        );
+        let mut cut = "ab\u{e9}".as_bytes().to_vec();
+        cut.pop();
+        assert_eq!(whole_lines(cut), b"ab");
+        // Bytes that are not UTF-8 at all are left for decode to refuse.
+        assert_eq!(whole_lines(vec![0xff, b'a']), vec![0xff, b'a']);
+    }
 
     #[test]
     fn text_names() {

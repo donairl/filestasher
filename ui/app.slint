@@ -22,6 +22,7 @@ export struct FileEntry {
     name: string,
     is-dir: bool,
     is-image: bool,
+    is-svg: bool,
     is-hidden: bool,
     size: string,
     modified: string,
@@ -223,6 +224,9 @@ export component MainWindow inherits Window {
     in-out property <string> search-text;
     in property <string> search-info;
     callback search-changed(string);
+    // Whether names starting with a dot are listed, in both panes.
+    in property <bool> show-hidden: true;
+    callback toggle-hidden();
     // 0 = name, 1 = size, 2 = modified
     in property <int> sort-column: 2;
     in property <bool> sort-descending: true;
@@ -244,6 +248,8 @@ export component MainWindow inherits Window {
     // The pane that was clicked last gets the keyboard shortcuts.
     property <bool> keys-local;
     callback row-activated(int);
+    // Opens a file in the text editor even when it is an image (SVG).
+    callback row-edit(int);
     callback row-context(int);
     // Copies the paths of the selected rows; true = as s3:// URIs.
     callback copy-path(bool);
@@ -275,6 +281,7 @@ export component MainWindow inherits Window {
     callback local-row-range(int);
     callback local-row-context(int);
     callback local-row-activated(int);
+    callback local-row-edit(int);
     callback local-ask-rename();
     callback local-delete-selected();
     in property <int> local-sort-column: 2;
@@ -374,10 +381,16 @@ export component MainWindow inherits Window {
     in property <string> preview-info;
     in property <string> preview-message;
     in property <image> preview-image;
+    // Other images of the same folder to step to.
+    in property <bool> preview-has-prev;
+    in property <bool> preview-has-next;
+    callback preview-step(int);
 
-    // Overwrite question: 0 overwrite, 1 skip existing, 2 cancel
+    // Overwrite question: 0 overwrite, 1 skip existing, 2 cancel,
+    // 3 skip unchanged (same size, not older)
     in-out property <bool> conflict-open;
     in property <string> conflict-text;
+    in property <bool> conflict-can-skip-unchanged;
     callback conflict-choice(int);
 
     // Confirm dialog
@@ -450,6 +463,14 @@ export component MainWindow inherits Window {
                 root.preview-open = false;
                 return accept;
             }
+            if (root.preview-open && ev.text == Key.LeftArrow) {
+                root.preview-step(-1);
+                return accept;
+            }
+            if (root.preview-open && ev.text == Key.RightArrow) {
+                root.preview-step(1);
+                return accept;
+            }
             if (root.editor-open || root.server-dialog-open || root.newfolder-open || root.conflict-open || root.confirm-open || root.preview-open || root.prompt-open) {
                 return reject;
             }
@@ -479,6 +500,8 @@ export component MainWindow inherits Window {
                 root.clip-copy(ev.text == "x");
             } else if (ev.modifiers.control && ev.text == "v" && !root.keys-local && root.can-paste) {
                 root.paste();
+            } else if (ev.modifiers.control && ev.text == "h") {
+                root.toggle-hidden();
             } else {
                 return reject;
             }
@@ -762,6 +785,14 @@ export component MainWindow inherits Window {
                     }
                 }
 
+IconButton {
+                    icon: root.show-hidden ? @image-url("icons/eye.svg") : @image-url("icons/eye-off.svg");
+                    tooltip: root.show-hidden ? "Hide hidden files (Ctrl+H)" : "Show hidden files (Ctrl+H)";
+                    clicked => {
+                        root.toggle-hidden();
+                    }
+                }
+
                 IconButton {
                     icon: @image-url("icons/upload.svg");
                     tooltip: "Upload";
@@ -876,6 +907,12 @@ export component MainWindow inherits Window {
                                 title: "Preview";
                                 activated => {
                                     root.row-activated(i);
+                                }
+                            }
+                            if entry.is-svg: MenuItem {
+                                title: "Edit as Text";
+                                activated => {
+                                    root.row-edit(i);
                                 }
                             }
                             MenuItem {
@@ -1165,6 +1202,14 @@ export component MainWindow inherits Window {
                     }
 
                     IconButton {
+                        icon: root.show-hidden ? @image-url("icons/eye.svg") : @image-url("icons/eye-off.svg");
+                        tooltip: root.show-hidden ? "Hide hidden files (Ctrl+H)" : "Show hidden files (Ctrl+H)";
+                        clicked => {
+                            root.toggle-hidden();
+                        }
+                    }
+
+                    IconButton {
                         icon: @image-url("icons/folder-plus.svg");
                         tooltip: "New Folder";
                         clicked => {
@@ -1248,6 +1293,12 @@ export component MainWindow inherits Window {
                                     title: "Preview";
                                     activated => {
                                         root.local-row-activated(i);
+                                    }
+                                }
+                                if entry.is-svg: MenuItem {
+                                    title: "Edit as Text";
+                                    activated => {
+                                        root.local-row-edit(i);
                                     }
                                 }
                                 MenuItem {
@@ -1413,6 +1464,24 @@ export component MainWindow inherits Window {
                     text: root.preview-info;
                     color: #cccccc;
                     vertical-alignment: center;
+                }
+
+                if root.preview-has-prev || root.preview-has-next: Button {
+                    text: "‹ Previous";
+                    enabled: root.preview-has-prev;
+                    clicked => {
+                        root.preview-step(-1);
+                        keys.focus();
+                    }
+                }
+
+                if root.preview-has-prev || root.preview-has-next: Button {
+                    text: "Next ›";
+                    enabled: root.preview-has-next;
+                    clicked => {
+                        root.preview-step(1);
+                        keys.focus();
+                    }
                 }
 
                 Button {
@@ -1916,7 +1985,7 @@ export component MainWindow inherits Window {
 
     if root.conflict-open: Modal {
         title: "Files already exist";
-        box-width: 480px;
+        box-width: 560px;
         Text {
             text: root.conflict-text;
             wrap: word-wrap;
@@ -1940,6 +2009,14 @@ export component MainWindow inherits Window {
                 clicked => {
                     root.conflict-open = false;
                     root.conflict-choice(1);
+                }
+            }
+
+            if root.conflict-can-skip-unchanged: Button {
+                text: "Skip unchanged";
+                clicked => {
+                    root.conflict-open = false;
+                    root.conflict-choice(3);
                 }
             }
 

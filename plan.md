@@ -44,7 +44,7 @@ Tandai `[x]` saat selesai. Prioritas 1 selesai di cabang `feat/priority-1`.
   4 berkas sekaligus dan 4 part sekaligus untuk S3. FTP tetap 1 karena satu
   koneksi dikunci per `Conn`.
 
-- [ ] **Batalkan multipart saat Cancel** (S)
+- [x] **Batalkan multipart saat Cancel** (S)
   Abort sudah dipanggil saat upload gagal (`src/s3.rs:327`) tetapi tidak saat
   dibatalkan — lihat catatan di `Transfer::discard_partial`
   (`src/main.rs:197`). Part yatim menambah biaya penyimpanan.
@@ -55,7 +55,7 @@ Tandai `[x]` saat selesai. Prioritas 1 selesai di cabang `feat/priority-1`.
   transfer, dan "Retry failed" untuk berkas yang gagal (daftarnya sudah ada di
   `Outcome::failed`).
 
-- [ ] **Lewati berkas yang tidak berubah** (S)
+- [x] **Lewati berkas yang tidak berubah** (S)
   Di dialog konflik, tambah pilihan "Skip if same size and newer" selain
   overwrite / skip. Dasar untuk fitur sinkronisasi di bawah.
 
@@ -63,7 +63,7 @@ Tandai `[x]` saat selesai. Prioritas 1 selesai di cabang `feat/priority-1`.
   Unduh ke `nama.part`, lanjutkan dengan HTTP Range (S3) atau offset
   (SFTP/FTP `REST`), ganti nama setelah selesai.
 
-- [ ] **Content-Type saat upload S3** (S)
+- [x] **Content-Type saat upload S3** (S)
   `upload_file` tidak mengisi `content_type`, jadi berkas tersaji sebagai
   `application/octet-stream`. Tebak dari ekstensi (`mime_guess`). Penting
   untuk bucket yang melayani situs statis.
@@ -83,11 +83,11 @@ Tandai `[x]` saat selesai. Prioritas 1 selesai di cabang `feat/priority-1`.
   Pencarian sekarang hanya di folder aktif. Tambah mode "termasuk subfolder"
   memakai `list_all`, dengan hasil mengalir dan bisa dibatalkan.
 
-- [ ] **Tombol tampil/sembunyi berkas tersembunyi** (S)
+- [x] **Tombol tampil/sembunyi berkas tersembunyi** (S)
   0.4.0 selalu menampilkan dotfile dengan warna redup. Tambah toggle (Ctrl+H)
   dan simpan pilihannya.
 
-- [ ] **Pratinjau lebih banyak tipe** (S)
+- [x] **Pratinjau lebih banyak tipe** (S)
   Tampilan baca-saja untuk teks di atas 2 MB (potongan awal), dan SVG. Tombol
   berikutnya/sebelumnya di pratinjau gambar.
 
@@ -120,7 +120,7 @@ Tandai `[x]` saat selesai. Prioritas 1 selesai di cabang `feat/priority-1`.
 - [ ] **Tes integrasi S3 di CI** (M) — README menyebut operasi S3 diuji
   manual. Jalankan MinIO di GitHub Actions; SFTP dan FTP sudah punya tes
   round-trip.
-- [ ] **Build macOS di rilis** (S) — `release.yml` hanya membuat Linux dan
+- [x] **Build macOS di rilis** (S) — `release.yml` hanya membuat Linux dan
   Windows, padahal README mendokumentasikan path konfigurasi macOS.
 
 ## Urutan yang disarankan
