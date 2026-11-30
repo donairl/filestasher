@@ -44,7 +44,7 @@ Tandai `[x]` saat selesai. Prioritas 1 selesai di cabang `feat/priority-1`.
   4 berkas sekaligus dan 4 part sekaligus untuk S3. FTP tetap 1 karena satu
   koneksi dikunci per `Conn`.
 
-- [ ] **Batalkan multipart saat Cancel** (S)
+- [x] **Batalkan multipart saat Cancel** (S)
   Abort sudah dipanggil saat upload gagal (`src/s3.rs:327`) tetapi tidak saat
   dibatalkan — lihat catatan di `Transfer::discard_partial`
   (`src/main.rs:197`). Part yatim menambah biaya penyimpanan.
@@ -63,7 +63,7 @@ Tandai `[x]` saat selesai. Prioritas 1 selesai di cabang `feat/priority-1`.
   Unduh ke `nama.part`, lanjutkan dengan HTTP Range (S3) atau offset
   (SFTP/FTP `REST`), ganti nama setelah selesai.
 
-- [ ] **Content-Type saat upload S3** (S)
+- [x] **Content-Type saat upload S3** (S)
   `upload_file` tidak mengisi `content_type`, jadi berkas tersaji sebagai
   `application/octet-stream`. Tebak dari ekstensi (`mime_guess`). Penting
   untuk bucket yang melayani situs statis.

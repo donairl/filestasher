@@ -289,6 +289,7 @@ pub async fn upload_file(
             .put_object()
             .bucket(bucket)
             .key(key)
+            .content_type(content_type(key))
             .body(body)
             .send()
             .await
@@ -301,6 +302,7 @@ pub async fn upload_file(
         .create_multipart_upload()
         .bucket(bucket)
         .key(key)
+        .content_type(content_type(key))
         .send()
         .await
         .map_err(|e| sdk_err(&format!("upload {key}"), e))?
@@ -308,34 +310,67 @@ pub async fn upload_file(
         .context("server returned no upload id")?
         .to_string();
 
-    match upload_parts(client, bucket, key, src, size, &upload_id, progress).await {
-        Ok(parts) => {
-            client
-                .complete_multipart_upload()
-                .bucket(bucket)
-                .key(key)
-                .upload_id(&upload_id)
-                .multipart_upload(
-                    CompletedMultipartUpload::builder()
-                        .set_parts(Some(parts))
-                        .build(),
-                )
-                .send()
-                .await
-                .map_err(|e| sdk_err(&format!("upload {key}"), e))?;
-            Ok(())
-        }
-        Err(e) => {
-            // Best effort: free the parts already stored on the server.
-            let _ = client
-                .abort_multipart_upload()
-                .bucket(bucket)
-                .key(key)
-                .upload_id(&upload_id)
-                .send()
-                .await;
-            Err(e)
-        }
+    // Frees the parts stored so far unless the upload completes, whether it
+    // fails or is cancelled by dropping this future.
+    let mut guard = AbortOnDrop {
+        client: client.clone(),
+        bucket: bucket.to_string(),
+        key: key.to_string(),
+        upload_id: Some(upload_id.clone()),
+    };
+    let parts = upload_parts(client, bucket, key, src, size, &upload_id, progress).await?;
+    client
+        .complete_multipart_upload()
+        .bucket(bucket)
+        .key(key)
+        .upload_id(&upload_id)
+        .multipart_upload(
+            CompletedMultipartUpload::builder()
+                .set_parts(Some(parts))
+                .build(),
+        )
+        .send()
+        .await
+        .map_err(|e| sdk_err(&format!("upload {key}"), e))?;
+    guard.upload_id = None;
+    Ok(())
+}
+
+/// MIME type for `key`, guessed from its extension, so browsers and static
+/// sites serve the object correctly instead of as a download.
+fn content_type(key: &str) -> String {
+    mime_guess::from_path(key)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_string()
+}
+
+/// Aborts a multipart upload when dropped while `upload_id` is still set.
+struct AbortOnDrop {
+    client: Client,
+    bucket: String,
+    key: String,
+    upload_id: Option<String>,
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        let Some(upload_id) = self.upload_id.take() else {
+            return;
+        };
+        // Drop cannot await: abort in the background, best effort.
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let request = self
+            .client
+            .abort_multipart_upload()
+            .bucket(&self.bucket)
+            .key(&self.key)
+            .upload_id(upload_id);
+        rt.spawn(async move {
+            let _ = request.send().await;
+        });
     }
 }
 
@@ -582,5 +617,18 @@ mod tests {
         assert!(url.contains("X-Amz-Expires=3600"), "{url}");
         assert!(url.contains("X-Amz-Signature="), "{url}");
         assert!(!url.contains("sk"), "{url}");
+    }
+
+    #[test]
+    fn content_type_follows_the_extension() {
+        assert_eq!(content_type("site/index.html"), "text/html");
+        assert_eq!(content_type("a/b/style.CSS"), "text/css");
+        assert_eq!(content_type("photo.jpg"), "image/jpeg");
+        assert_eq!(content_type("app.js"), "text/javascript");
+        assert_eq!(content_type("no-extension"), "application/octet-stream");
+        assert_eq!(
+            content_type("folder.d/blob.unknownext"),
+            "application/octet-stream"
+        );
     }
 }

@@ -201,10 +201,8 @@ impl Transfer {
                 let _ = tokio::fs::remove_file(&f.local).await;
             }
             // S3 replaces an object only when its upload completes, so the
-            // key still holds the old object, if any, and must stay.
-            // ponytail: the parts of a cancelled S3 multipart upload stay on
-            // the server until a bucket lifecycle rule or an abort removes
-            // them. Abort here when that storage starts to matter.
+            // key still holds the old object, if any, and must stay. The
+            // parts of a multipart upload are aborted by `s3::upload_file`.
             TransferKind::Upload { .. } if matches!(self.client, Remote::S3(_)) => {}
             // SFTP and FTP write in place: a half-written file is left.
             TransferKind::Upload { .. } => {
