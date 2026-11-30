@@ -114,9 +114,10 @@ Tandai `[x]` saat selesai. Prioritas 1 selesai di cabang `feat/priority-1`.
 
 ## Penunjang (bukan fitur, tetapi mempermudah semua di atas)
 
-- [ ] **Pecah `src/main.rs`** (M) — 2819 baris. Pisahkan transfer, editor,
-  panel lokal, dan dialog server ke modul sendiri sebelum menambah panel
-  antrean.
+- [x] **Pecah `src/main.rs`** (M) — dari 3776 baris menjadi 1559. Kini
+  ada `transfer.rs`, `viewer.rs` (pratinjau + editor), `local.rs`,
+  `servers.rs`, dan `sort.rs`; `main.rs` tinggal state, tab dan navigasi,
+  drag and drop, bucket, share/copy/move, dan `main()`.
 - [ ] **Tes integrasi S3 di CI** (M) — README menyebut operasi S3 diuji
   manual. Jalankan MinIO di GitHub Actions; SFTP dan FTP sudah punya tes
   round-trip.
