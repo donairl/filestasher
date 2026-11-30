@@ -23,6 +23,9 @@ use crate::config::ServerProfile;
 const MULTIPART_THRESHOLD: u64 = 32 * 1024 * 1024;
 const MIN_PART_SIZE: u64 = 16 * 1024 * 1024;
 const MAX_PARTS: u64 = 10_000;
+/// Parts of one multipart upload sent at once. Each streams from the file,
+/// so this does not multiply memory use.
+const PARALLEL_PARTS: usize = 4;
 /// Entries fetched per listing request.
 const PAGE_SIZE: i32 = 1000;
 
@@ -435,40 +438,72 @@ async fn upload_parts(
     upload_id: &str,
     progress: Progress<'_>,
 ) -> Result<Vec<CompletedPart>> {
+    use futures_util::StreamExt;
+    use futures_util::stream::FuturesUnordered;
+
     let part_size = MIN_PART_SIZE.max(size.div_ceil(MAX_PARTS));
-    let mut parts = Vec::new();
-    let mut offset = 0u64;
-    let mut number = 1i32;
-    while offset < size {
-        let len = part_size.min(size - offset);
-        let body = ByteStream::read_from()
-            .path(src)
-            .offset(offset)
-            .length(Length::Exact(len))
-            .build()
-            .await
-            .with_context(|| format!("cannot read {}", src.display()))?;
-        let resp = client
-            .upload_part()
-            .bucket(bucket)
-            .key(key)
-            .upload_id(upload_id)
-            .part_number(number)
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| sdk_err(&format!("upload {key} part {number}"), e))?;
-        parts.push(
-            CompletedPart::builder()
-                .part_number(number)
-                .set_e_tag(resp.e_tag().map(str::to_string))
-                .build(),
-        );
-        progress(len);
-        offset += len;
-        number += 1;
+    // (part number, offset, length)
+    let mut parts = (0..size.div_ceil(part_size)).map(|i| {
+        let offset = i * part_size;
+        (i as i32 + 1, offset, part_size.min(size - offset))
+    });
+    let mut running = FuturesUnordered::new();
+    let mut done = Vec::new();
+    loop {
+        // Topped up as parts finish, so at most `PARALLEL_PARTS` are in flight.
+        while running.len() < PARALLEL_PARTS
+            && let Some((number, offset, len)) = parts.next()
+        {
+            running.push(upload_part(
+                client, bucket, key, src, upload_id, number, offset, len, progress,
+            ));
+        }
+        match running.next().await {
+            // The first error returns, dropping the parts in flight.
+            Some(part) => done.push(part?),
+            None => break,
+        }
     }
-    Ok(parts)
+    // Completing the upload needs the parts in ascending order.
+    done.sort_by_key(|p| p.part_number());
+    Ok(done)
+}
+
+/// Sends `len` bytes of `src` from `offset` as part `number`.
+#[allow(clippy::too_many_arguments)]
+async fn upload_part(
+    client: &Client,
+    bucket: &str,
+    key: &str,
+    src: &Path,
+    upload_id: &str,
+    number: i32,
+    offset: u64,
+    len: u64,
+    progress: Progress<'_>,
+) -> Result<CompletedPart> {
+    let body = ByteStream::read_from()
+        .path(src)
+        .offset(offset)
+        .length(Length::Exact(len))
+        .build()
+        .await
+        .with_context(|| format!("cannot read {}", src.display()))?;
+    let resp = client
+        .upload_part()
+        .bucket(bucket)
+        .key(key)
+        .upload_id(upload_id)
+        .part_number(number)
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| sdk_err(&format!("upload {key} part {number}"), e))?;
+    progress(len);
+    Ok(CompletedPart::builder()
+        .part_number(number)
+        .set_e_tag(resp.e_tag().map(str::to_string))
+        .build())
 }
 
 pub async fn delete_keys(client: &Client, bucket: &str, keys: &[String]) -> Result<()> {

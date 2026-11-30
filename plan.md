@@ -38,11 +38,11 @@ Tandai `[x]` saat selesai. Prioritas 1 selesai di cabang `feat/priority-1`.
 
 ## Prioritas 2 — transfer lebih cepat dan lebih bisa diandalkan
 
-- [ ] **Transfer paralel** (M)
-  `Transfer::run` (`src/main.rs:160`) memproses berkas satu per satu, dan
-  `s3::upload_parts` (`src/s3.rs:338`) mengunggah part satu per satu. Jalankan
-  4 berkas sekaligus dan 4 part sekaligus untuk S3. FTP tetap 1 karena satu
-  koneksi dikunci per `Conn`.
+- [x] **Transfer paralel** (M)
+  `Transfer::run` (`src/transfer.rs`) menjalankan 4 berkas sekaligus untuk
+  S3 dan SFTP, `s3::upload_parts` mengirim 4 part sekaligus. FTP tetap 1
+  karena satu koneksi transfer dikunci per `Conn`. Tes S3 terintegrasi
+  `s3_parallel_round_trip_and_cancel` (ignored) menunggu server S3.
 
 - [x] **Batalkan multipart saat Cancel** (S)
   Abort sudah dipanggil saat upload gagal (`src/s3.rs:327`) tetapi tidak saat
