@@ -120,7 +120,7 @@ Tandai `[x]` saat selesai. Prioritas 1 selesai di cabang `feat/priority-1`.
 - [ ] **Tes integrasi S3 di CI** (M) — README menyebut operasi S3 diuji
   manual. Jalankan MinIO di GitHub Actions; SFTP dan FTP sudah punya tes
   round-trip.
-- [ ] **Build macOS di rilis** (S) — `release.yml` hanya membuat Linux dan
+- [x] **Build macOS di rilis** (S) — `release.yml` hanya membuat Linux dan
   Windows, padahal README mendokumentasikan path konfigurasi macOS.
 
 ## Urutan yang disarankan

@@ -201,15 +201,18 @@ be entered again.
   batch continues and the status bar reports how many failed, with the first
   error.
 - **Cancel** in the status bar stops all running transfers. The file that was
-  in progress is removed again; files already transferred stay. On S3, the
-  parts of a cancelled large upload stay on the server until the bucket's
-  lifecycle rule for incomplete multipart uploads removes them.
+  in progress is removed again; files already transferred stay. On S3, a
+  cancelled large upload is aborted, so its parts do not stay on the server.
+  Only when the app quits before the abort is sent do they remain, until the
+  bucket's lifecycle rule for incomplete multipart uploads removes them.
+- S3 uploads get a `Content-Type` guessed from the file extension, so a
+  bucket that serves a static site sends `.html`, `.css` and images correctly.
 - **Rename** is in the right-click menu. It refuses a name that is already
   taken. S3 has no rename: every object is copied to its new key and the old
   one deleted, so renaming a large folder takes one request per object, and
   objects over 5 GB cannot be renamed.
-- The editor opens UTF-8 text files up to 2 MB; binary and larger files are
-  refused with a message. **Save** asks first, then overwrites the file itself
+- The editor opens UTF-8 text files. Binary files are refused with a
+  message; files over 2 MB open read only with their first 2 MB. **Save** asks first, then overwrites the file itself
   (on a server: uploads it again), and warns when the file changed since it
   was opened. Line endings (LF or CRLF) are kept. A local file that cannot be
   written opens read-only.
@@ -254,17 +257,26 @@ the window stays responsive during transfers.
 ## Releasing
 
 Pushing a tag that starts with `v` runs `.github/workflows/release.yml`. It
-builds the Linux and Windows binaries and attaches them to a GitHub release
-for that tag:
+builds the Linux, Windows and macOS binaries and attaches them to a GitHub
+release for that tag:
 
 ```sh
 git tag v0.1.0
 git push origin v0.1.0
 ```
 
-The release gets `filestasher-<tag>-linux-x86_64.tar.gz` and
-`filestasher-<tag>-windows-x86_64.zip`. Keep the tag in step with `version` in
-`Cargo.toml`.
+The release gets `filestasher-<tag>-linux-x86_64.tar.gz`,
+`filestasher-<tag>-windows-x86_64.zip`, and
+`filestasher-<tag>-macos-aarch64.tar.gz` (Apple silicon) and
+`filestasher-<tag>-macos-x86_64.tar.gz` (Intel). Keep the tag in step with
+`version` in `Cargo.toml`.
+
+The macOS binaries are not signed or notarized. After unpacking, remove the
+quarantine flag once, or macOS refuses to open the file:
+
+```sh
+xattr -d com.apple.quarantine filestasher
+```
 
 ## Tests
 
