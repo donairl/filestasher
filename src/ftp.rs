@@ -1,25 +1,55 @@
-//! Plain FTP. Keys have the same shape as in [`crate::sftp`]: absolute remote
-//! paths without the leading slash, folders ending in `/`.
-// ponytail: no FTPS, so the password and the data travel unencrypted. Add the
-// suppaftp rustls feature and a "TLS" option when a server offers it.
+//! FTP, plain or with explicit TLS (FTPS). Keys have the same shape as in
+//! [`crate::sftp`]: absolute remote paths without the leading slash, folders
+//! ending in `/`.
 
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use suppaftp::list::File;
-use suppaftp::tokio::AsyncFtpStream;
+use suppaftp::tokio::{AsyncRustlsConnector, AsyncRustlsFtpStream};
+use suppaftp::tokio_rustls::TlsConnector;
+use suppaftp::tokio_rustls::rustls::{self, ClientConfig, RootCertStore};
 use suppaftp::types::FileType;
 use tokio::io::AsyncReadExt;
 use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard};
 
-use crate::config::ServerProfile;
+use crate::config::{Protocol, ServerProfile};
 use crate::remote::{abs, ancestors, pump, save_to};
 use crate::s3::{Entry, Page, Progress};
 use crate::sftp::parse_host;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// One stream type for both: a plain connection simply never switches to TLS.
+type AsyncFtpStream = AsyncRustlsFtpStream;
+
+/// TLS settings for FTPS: the system's trusted certificates, built once.
+/// Certificates are checked like a browser does; a self-signed server
+/// certificate is refused.
+// ponytail: no way to trust a self-signed certificate. Add a pinned
+// fingerprint per profile, asked like an unknown SSH host, when needed.
+fn tls_config() -> Result<Arc<ClientConfig>> {
+    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    if let Some(c) = CONFIG.get() {
+        return Ok(c.clone());
+    }
+    let mut roots = RootCertStore::empty();
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    if roots.is_empty() {
+        anyhow::bail!("no trusted TLS certificates found on this system");
+    }
+    // The provider is named, since the process may link more than one.
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("TLS setup failed")?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(CONFIG.get_or_init(|| Arc::new(config)).clone())
+}
 
 async fn connect(p: &ServerProfile) -> Result<AsyncFtpStream> {
     let host = p.host.trim();
@@ -36,6 +66,13 @@ async fn connect(p: &ServerProfile) -> Result<AsyncFtpStream> {
     .map_err(|_| anyhow::anyhow!("timed out"))
     .and_then(|r| Ok(r?))
     .with_context(|| format!("cannot connect to {host}:{port}"))?;
+    if p.protocol == Protocol::Ftps {
+        let tls = AsyncRustlsConnector::from(TlsConnector::from(tls_config()?));
+        ftp = ftp
+            .into_secure(tls, &host)
+            .await
+            .with_context(|| format!("TLS with {host} failed"))?;
+    }
     // Servers behind NAT announce an address that cannot be reached; the
     // data connection goes to the host we already talk to instead.
     ftp.set_passive_nat_workaround(true);
@@ -92,9 +129,13 @@ impl Conn {
         }
     }
 
-    /// `ftp://user@host/key`.
+    /// `ftp://user@host/key`, or `ftps://` with TLS.
     pub fn uri(&self, key: &str) -> String {
-        format!("ftp://{}/{key}", self.profile.host.trim())
+        let scheme = match self.profile.protocol {
+            Protocol::Ftps => "ftps",
+            _ => "ftp",
+        };
+        format!("{scheme}://{}/{key}", self.profile.host.trim())
     }
 
     /// The connection in `slot`, opened now if it is missing or went stale.
@@ -296,14 +337,17 @@ impl Conn {
 
 /// End-to-end check against a real server:
 /// `FTP_TEST_HOST=user@host:port FTP_TEST_PASSWORD=… [FTP_TEST_DIR=…]
-/// cargo test ftp::ftp_round_trip -- --ignored`
+/// [FTP_TEST_TLS=1] cargo test ftp::ftp_round_trip -- --ignored`
 #[cfg(test)]
 #[tokio::test]
 #[ignore = "needs an FTP server"]
 async fn ftp_round_trip() {
     let env = |k| std::env::var(k).unwrap_or_default();
     let conn = Conn::new(&ServerProfile {
-        protocol: crate::config::Protocol::Ftp,
+        protocol: match env("FTP_TEST_TLS").as_str() {
+            "" => Protocol::Ftp,
+            _ => Protocol::Ftps,
+        },
         host: env("FTP_TEST_HOST"),
         password: env("FTP_TEST_PASSWORD"),
         bucket: env("FTP_TEST_DIR"),

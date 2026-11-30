@@ -9,7 +9,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use russh::client::{self, Handle};
+use russh::client::{self, Handle, KeyboardInteractiveAuthResponse};
+use russh::keys::agent::AgentIdentity;
+use russh::keys::agent::client::AgentClient;
 use russh::keys::{
     HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, known_hosts, load_secret_key,
 };
@@ -113,13 +115,23 @@ impl client::Handler for HostCheck {
     }
 }
 
-/// Key file first (the given one, else the usual `~/.ssh` defaults), then the
-/// password. `password` also unlocks the key file.
-// ponytail: no ssh-agent and no keyboard-interactive (OTP) login. Add when a
-// server needs them.
+/// Asks the user the questions of a keyboard-interactive login, such as a
+/// one-time code. Gets a title, the server's instructions and the prompts as
+/// (text, echo the answer); the answers come back in the same order. A
+/// dropped sender means the user cancelled. Installed by the app at startup.
+pub type AskPrompts =
+    fn(String, String, Vec<(String, bool)>) -> tokio::sync::oneshot::Receiver<Vec<String>>;
+pub static ASK_PROMPTS: OnceLock<AskPrompts> = OnceLock::new();
+
+/// Tries, in order: the key file named in the profile, the keys held by
+/// ssh-agent (Pageant on Windows), the usual `~/.ssh` keys when no key file is
+/// named, the password, and finally keyboard-interactive, where the server
+/// asks questions such as a one-time code. `password` also unlocks the key
+/// file.
 async fn authenticate(
     handle: &mut Handle<HostCheck>,
     user: &str,
+    host: &str,
     password: &str,
     key_file: &str,
 ) -> Result<()> {
@@ -134,20 +146,16 @@ async fn authenticate(
             .filter(|p| p.exists())
             .collect(),
     };
-    for path in keys {
-        let key = match load_secret_key(&path, (!password.is_empty()).then_some(password)) {
-            Ok(k) => k,
-            Err(e) if explicit => {
-                return Err(e).with_context(|| format!("cannot load key {}", path.display()));
-            }
-            // A default key that is locked or unreadable is just skipped.
-            Err(_) => continue,
-        };
-        let hash = handle.best_supported_rsa_hash().await?.flatten();
-        let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
-        if handle.authenticate_publickey(user, key).await?.success() {
-            return Ok(());
-        }
+    // The named key goes first: servers stop after a few rejected keys, and
+    // an agent may hold many.
+    if explicit && try_key_files(handle, user, password, &keys, true).await? {
+        return Ok(());
+    }
+    if try_agent(handle, user).await {
+        return Ok(());
+    }
+    if !explicit && try_key_files(handle, user, password, &keys, false).await? {
+        return Ok(());
     }
     if !password.is_empty()
         && handle
@@ -157,7 +165,145 @@ async fn authenticate(
     {
         return Ok(());
     }
-    bail!("authentication failed (key file and password both rejected)")
+    if keyboard_interactive(handle, user, host, password).await? {
+        return Ok(());
+    }
+    bail!("authentication failed (keys, password and keyboard-interactive were all rejected)")
+}
+
+/// Whether one of the key files was accepted. A named key that cannot be
+/// loaded is an error; a default key that is locked or unreadable is skipped.
+async fn try_key_files(
+    handle: &mut Handle<HostCheck>,
+    user: &str,
+    password: &str,
+    keys: &[PathBuf],
+    explicit: bool,
+) -> Result<bool> {
+    for path in keys {
+        let key = match load_secret_key(path, (!password.is_empty()).then_some(password)) {
+            Ok(k) => k,
+            Err(e) if explicit => {
+                return Err(e).with_context(|| format!("cannot load key {}", path.display()));
+            }
+            Err(_) => continue,
+        };
+        let hash = handle.best_supported_rsa_hash().await?.flatten();
+        let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
+        if handle.authenticate_publickey(user, key).await?.success() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a key held by the running SSH agent was accepted. No agent, or an
+/// agent that fails, just means no.
+async fn try_agent(handle: &mut Handle<HostCheck>, user: &str) -> bool {
+    #[cfg(unix)]
+    let agent = AgentClient::connect_env().await.map(AgentClient::dynamic);
+    #[cfg(windows)]
+    let agent = AgentClient::connect_pageant()
+        .await
+        .map(AgentClient::dynamic);
+    let Ok(mut agent) = agent else {
+        return false;
+    };
+    let Ok(identities) = agent.request_identities().await else {
+        return false;
+    };
+    let rsa_hash = match handle.best_supported_rsa_hash().await {
+        Ok(h) => h.flatten(),
+        Err(_) => return false,
+    };
+    for identity in identities {
+        // ponytail: certificates held by the agent are skipped; use
+        // authenticate_certificate_with when someone logs in with one.
+        let AgentIdentity::PublicKey { key, .. } = identity else {
+            continue;
+        };
+        let hash = if key.algorithm().is_rsa() {
+            rsa_hash
+        } else {
+            None
+        };
+        match handle
+            .authenticate_publickey_with(user, key, hash, &mut agent)
+            .await
+        {
+            Ok(r) if r.success() => return true,
+            Ok(_) => {}
+            // The handle stays usable after a failed signature.
+            Err(_) => {}
+        }
+    }
+    false
+}
+
+/// Answers that need no one at the keyboard: none for an empty round, the
+/// profile's password when the only question is a hidden password prompt.
+/// `None` means the user must answer. The password is offered once, so a
+/// wrong one is not sent again and again.
+fn auto_answers(
+    prompts: &[(String, bool)],
+    password: &str,
+    used: &mut bool,
+) -> Option<Vec<String>> {
+    match prompts {
+        [] => Some(Vec::new()),
+        [(text, false)]
+            if !*used && !password.is_empty() && text.to_lowercase().contains("password") =>
+        {
+            *used = true;
+            Some(vec![password.to_string()])
+        }
+        _ => None,
+    }
+}
+
+/// Keyboard-interactive login: the server sends rounds of questions until it
+/// accepts or refuses. Whether it accepted.
+async fn keyboard_interactive(
+    handle: &mut Handle<HostCheck>,
+    user: &str,
+    host: &str,
+    password: &str,
+) -> Result<bool> {
+    let mut reply = handle
+        .authenticate_keyboard_interactive_start(user, None)
+        .await?;
+    let mut password_used = false;
+    loop {
+        let (name, instructions, prompts) = match reply {
+            KeyboardInteractiveAuthResponse::Success => return Ok(true),
+            KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(false),
+            KeyboardInteractiveAuthResponse::InfoRequest {
+                name,
+                instructions,
+                prompts,
+            } => (name, instructions, prompts),
+        };
+        let prompts: Vec<(String, bool)> =
+            prompts.into_iter().map(|p| (p.prompt, p.echo)).collect();
+        let answers = match auto_answers(&prompts, password, &mut password_used) {
+            Some(a) => a,
+            None => {
+                let Some(ask) = ASK_PROMPTS.get() else {
+                    bail!("the server asks questions to log in, and no one can answer them");
+                };
+                let title = match name.trim() {
+                    "" => format!("Login to {user}@{host}"),
+                    n => format!("{n} ({user}@{host})"),
+                };
+                ask(title, instructions, prompts)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("login cancelled"))?
+            }
+        };
+        reply = handle
+            .authenticate_keyboard_interactive_respond(answers)
+            .await?;
+    }
 }
 
 /// An open SFTP session. The handles keep every hop of the tunnel alive.
@@ -221,7 +367,7 @@ async fn connect(p: &ServerProfile) -> Result<Live> {
             }
         };
         let mut handle = opened.with_context(|| format!("cannot connect to {host}:{port}"))?;
-        authenticate(&mut handle, &user, password, &p.key_file)
+        authenticate(&mut handle, &user, &host, password, &p.key_file)
             .await
             .with_context(|| format!("{user}@{host}"))?;
         hops.push(handle);
@@ -475,6 +621,31 @@ mod tests {
         assert!(parse_host("me@box:ssh", 22).is_err());
         assert!(parse_host("me@", 22).is_err());
         assert!(parse_host("@box", 22).is_err());
+    }
+
+    #[test]
+    fn keyboard_interactive_answers() {
+        let q = |t: &str, echo| (t.to_string(), echo);
+        let mut used = false;
+        assert_eq!(auto_answers(&[], "pw", &mut used), Some(vec![]));
+        // The password answers one hidden password prompt, once.
+        let pw = [q("Password: ", false)];
+        assert_eq!(auto_answers(&pw, "pw", &mut used), Some(vec!["pw".into()]));
+        assert_eq!(auto_answers(&pw, "pw", &mut used), None);
+        // Anything else goes to the user.
+        let mut used = false;
+        assert_eq!(auto_answers(&pw, "", &mut used), None);
+        assert_eq!(
+            auto_answers(&[q("Verification code: ", false)], "pw", &mut used),
+            None
+        );
+        assert_eq!(
+            auto_answers(&[q("Password: ", true)], "pw", &mut used),
+            None
+        );
+        let two = [q("Password: ", false), q("OTP: ", false)];
+        assert_eq!(auto_answers(&two, "pw", &mut used), None);
+        assert!(!used);
     }
 }
 

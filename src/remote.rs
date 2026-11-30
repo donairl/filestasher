@@ -26,7 +26,7 @@ impl Remote {
         match p.protocol {
             Protocol::S3 => Remote::S3(s3::build_client(p)),
             Protocol::Sftp => Remote::Sftp(Arc::new(sftp::Conn::new(p))),
-            Protocol::Ftp => Remote::Ftp(Arc::new(ftp::Conn::new(p))),
+            Protocol::Ftp | Protocol::Ftps => Remote::Ftp(Arc::new(ftp::Conn::new(p))),
         }
     }
 
@@ -145,17 +145,22 @@ impl Remote {
         }
     }
 
+    /// Whether a file, or a folder when `key` ends in `/`, exists at `key`.
+    pub async fn taken(&self, bucket: &str, key: &str) -> Result<bool> {
+        match self {
+            // An S3 folder exists when anything lives under its prefix.
+            Remote::S3(c) if key.ends_with('/') => Ok(!s3::list_page(c, bucket, key, None)
+                .await?
+                .entries
+                .is_empty()),
+            _ => self.object_exists(bucket, key).await,
+        }
+    }
+
     /// Renames a file, or a folder when both keys end in `/`. Refuses to
     /// replace something that already exists.
     pub async fn rename(&self, bucket: &str, from: &str, to: &str) -> Result<()> {
-        let taken = match self {
-            // An S3 folder exists when anything lives under its prefix.
-            Remote::S3(c) if to.ends_with('/') => {
-                !s3::list_page(c, bucket, to, None).await?.entries.is_empty()
-            }
-            _ => self.object_exists(bucket, to).await?,
-        };
-        if taken {
+        if self.taken(bucket, to).await? {
             anyhow::bail!("{} already exists", self.path(to));
         }
         match self {
@@ -163,6 +168,25 @@ impl Remote {
             Remote::Sftp(c) => c.rename(from, to).await,
             Remote::Ftp(c) => c.rename(from, to).await,
         }
+    }
+
+    /// Deletes files and whole folders. Returns how many objects went.
+    pub async fn delete_entries(&self, bucket: &str, items: &[Entry]) -> Result<usize> {
+        let mut keys = Vec::new();
+        for item in items {
+            if item.is_dir {
+                keys.extend(
+                    self.list_all(bucket, &item.key)
+                        .await?
+                        .into_iter()
+                        .map(|(k, _)| k),
+                );
+            } else {
+                keys.push(item.key.clone());
+            }
+        }
+        self.delete_keys(bucket, &keys).await?;
+        Ok(keys.len())
     }
 
     /// `key` must end in `/`.
