@@ -110,6 +110,15 @@ impl Remote {
         }
     }
 
+    /// How many files a transfer moves at once. FTP has one transfer
+    /// connection, so its files would only queue for it.
+    pub fn parallel_transfers(&self) -> usize {
+        match self {
+            Remote::S3(_) | Remote::Sftp(_) => 4,
+            Remote::Ftp(_) => 1,
+        }
+    }
+
     /// Reads at most the first `limit` bytes of a file.
     pub async fn get_head(&self, bucket: &str, key: &str, limit: u64) -> Result<Vec<u8>> {
         match self {

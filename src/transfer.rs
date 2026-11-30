@@ -3,6 +3,13 @@
 
 use super::*;
 use crate::local::local_mtime;
+use crate::s3::Progress;
+use std::sync::atomic::AtomicU8;
+
+/// Where one file of a running transfer is, as Cancel needs to know.
+const WAITING: u8 = 0;
+const RUNNING: u8 = 1;
+const FINISHED: u8 = 2;
 
 /// One file of a transfer, in either direction.
 struct TransferFile {
@@ -87,42 +94,81 @@ impl Transfer {
         self.files.iter().filter(|f| f.unchanged).count()
     }
 
-    /// Transfers every file, in order. A file that fails is skipped and
-    /// reported; Cancel stops the file in progress and leaves out the rest.
+    /// Transfers every file, several at a time (see
+    /// [`Remote::parallel_transfers`]). A file that fails is skipped and
+    /// reported; Cancel stops the files in progress and leaves out the rest.
     async fn run(&self) -> Outcome {
+        use futures_util::StreamExt;
+        use futures_util::stream::FuturesUnordered;
+
         let job = Job::start(self.files.iter().map(|f| f.size).sum());
+        let progress = |n| job.add(n);
+        let state: Vec<AtomicU8> = self.files.iter().map(|_| AtomicU8::new(WAITING)).collect();
         let mut cancel = CANCEL.subscribe();
         let mut out = Outcome::default();
-        for f in &self.files {
-            let progress = |n| job.add(n);
-            let one = async {
-                match self.kind {
-                    TransferKind::Download { .. } => {
-                        self.client
-                            .download_file(&self.bucket, &f.key, &f.local, &progress)
-                            .await
-                    }
-                    TransferKind::Upload { .. } => {
-                        self.client
-                            .upload_file(&self.bucket, &f.key, &f.local, &progress)
-                            .await
-                    }
-                }
-            };
-            let result = tokio::select! {
-                r = one => r,
+        // (index, error) of the files that failed, in the order they ended.
+        let mut failed = Vec::new();
+
+        let parallel = self.client.parallel_transfers();
+        let mut running = FuturesUnordered::new();
+        let mut started = 0;
+        loop {
+            // Topped up as files finish, so at most `parallel` are in flight.
+            while running.len() < parallel && started < self.files.len() {
+                running.push(self.transfer_one(started, &state[started], &progress));
+                started += 1;
+            }
+            let next = tokio::select! {
+                next = running.next() => next,
                 _ = cancel.changed() => {
                     out.cancelled = true;
-                    self.discard_partial(f).await;
                     break;
                 }
             };
-            match result {
-                Ok(()) => out.done += 1,
-                Err(e) => out.failed.push(format!("{}: {e:#}", f.key)),
+            match next {
+                Some((_, Ok(()))) => out.done += 1,
+                Some((i, Err(e))) => failed.push((i, format!("{}: {e:#}", self.files[i].key))),
+                None => break,
             }
         }
+        // Stops the transfers still running before cleaning up after them.
+        drop(running);
+        if out.cancelled {
+            for (f, s) in self.files.iter().zip(&state) {
+                if s.load(Ordering::Relaxed) == RUNNING {
+                    self.discard_partial(f).await;
+                }
+            }
+        }
+        // Report failures in the order of the list, not of completion.
+        failed.sort_by_key(|(i, _)| *i);
+        out.failed = failed.into_iter().map(|(_, e)| e).collect();
         out
+    }
+
+    /// Transfers file `i`, keeping `state` up to date for Cancel.
+    async fn transfer_one(
+        &self,
+        i: usize,
+        state: &AtomicU8,
+        progress: Progress<'_>,
+    ) -> (usize, Result<()>) {
+        let f = &self.files[i];
+        state.store(RUNNING, Ordering::Relaxed);
+        let result = match self.kind {
+            TransferKind::Download { .. } => {
+                self.client
+                    .download_file(&self.bucket, &f.key, &f.local, progress)
+                    .await
+            }
+            TransferKind::Upload { .. } => {
+                self.client
+                    .upload_file(&self.bucket, &f.key, &f.local, progress)
+                    .await
+            }
+        };
+        state.store(FINISHED, Ordering::Relaxed);
+        (i, result)
     }
 
     /// Removes what a cancelled transfer left of `f`.
@@ -621,6 +667,150 @@ mod tests {
     /// A failed file does not stop the batch, and Cancel removes the partial
     /// file: `FTP_TEST_HOST=… FTP_TEST_PASSWORD=… cargo test
     /// transfer_failure_and_cancel -- --ignored`
+    /// Several files and the parts of a multipart upload go at once and
+    /// arrive intact, and Cancel aborts the multipart upload:
+    /// `S3_TEST_ENDPOINT=http://localhost:9000 S3_TEST_ACCESS_KEY=… \
+    /// S3_TEST_SECRET_KEY=… cargo test s3_parallel -- --ignored`
+    #[tokio::test]
+    #[ignore = "needs an S3 server"]
+    async fn s3_parallel_round_trip_and_cancel() {
+        let env = |k| std::env::var(k).unwrap_or_default();
+        let profile = ServerProfile {
+            endpoint: env("S3_TEST_ENDPOINT"),
+            access_key: env("S3_TEST_ACCESS_KEY"),
+            secret_key: env("S3_TEST_SECRET_KEY"),
+            region: "us-east-1".into(),
+            path_style: true,
+            ..Default::default()
+        };
+        let client = Remote::new(&profile);
+        let Remote::S3(s3c) = &client else {
+            unreachable!()
+        };
+        let bucket = format!("fstasher-test-{}", std::process::id());
+        crate::s3::create_bucket(s3c, &bucket).await.unwrap();
+
+        let src = tempfile::tempdir().unwrap();
+        let mut names = vec!["index.html".to_string()];
+        names.extend((1..=4).map(|i| format!("small-{i}.txt")));
+        for (i, name) in names.iter().enumerate() {
+            std::fs::write(src.path().join(name), format!("file {i}")).unwrap();
+        }
+        // 40 MiB of counters: three parts, and a part out of place shows.
+        let big: Vec<u8> = (0..10 * 1024 * 1024u32)
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        std::fs::write(src.path().join("big.bin"), &big).unwrap();
+        names.push("big.bin".into());
+
+        let plan = |kind, files| Transfer {
+            tab_id: 1,
+            client: client.clone(),
+            bucket: bucket.clone(),
+            kind,
+            files,
+            skipped_unsafe: 0,
+        };
+        let file = |local: PathBuf, key: String| TransferFile {
+            size: std::fs::metadata(&local).map_or(0, |m| m.len()),
+            local,
+            key,
+            exists: false,
+            unchanged: false,
+        };
+
+        let up: Vec<_> = names
+            .iter()
+            .map(|n| file(src.path().join(n), format!("up/{n}")))
+            .collect();
+        let out = plan(
+            TransferKind::Upload {
+                prefix: "up/".into(),
+            },
+            up,
+        )
+        .run()
+        .await;
+        assert_eq!(
+            (out.done, out.failed.len()),
+            (names.len(), 0),
+            "{:?}",
+            out.failed
+        );
+
+        let html = s3c
+            .head_object()
+            .bucket(&bucket)
+            .key("up/index.html")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(html.content_type(), Some("text/html"));
+
+        let dest = tempfile::tempdir().unwrap();
+        let down: Vec<_> = names
+            .iter()
+            .map(|n| file(dest.path().join(n), format!("up/{n}")))
+            .collect();
+        let kind = TransferKind::Download {
+            dest: dest.path().to_path_buf(),
+        };
+        let out = plan(kind, down).run().await;
+        assert_eq!(
+            (out.done, out.failed.len()),
+            (names.len(), 0),
+            "{:?}",
+            out.failed
+        );
+        for n in &names {
+            assert_eq!(
+                std::fs::read(dest.path().join(n)).unwrap(),
+                std::fs::read(src.path().join(n)).unwrap(),
+                "{n}"
+            );
+        }
+
+        // Cancelled during a large upload: no parts stay behind.
+        let huge = src.path().join("huge.bin");
+        std::fs::File::create(&huge)
+            .unwrap()
+            .set_len(1024 * 1024 * 1024)
+            .unwrap();
+        let up = vec![file(huge, "up/huge.bin".into())];
+        let plan_huge = plan(
+            TransferKind::Upload {
+                prefix: "up/".into(),
+            },
+            up,
+        );
+        let (out, ()) = tokio::join!(plan_huge.run(), async {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            CANCEL.send_modify(|n| *n += 1);
+        });
+        assert!(out.cancelled);
+        // The abort is sent in the background.
+        let mut left = usize::MAX;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let uploads = s3c
+                .list_multipart_uploads()
+                .bucket(&bucket)
+                .send()
+                .await
+                .unwrap();
+            left = uploads.uploads().len();
+            if left == 0 {
+                break;
+            }
+        }
+        assert_eq!(left, 0, "multipart uploads left after cancel");
+        assert!(!client.object_exists(&bucket, "up/huge.bin").await.unwrap());
+
+        let keys: Vec<String> = names.iter().map(|n| format!("up/{n}")).collect();
+        client.delete_keys(&bucket, &keys).await.unwrap();
+        crate::s3::delete_bucket(s3c, &bucket).await.unwrap();
+    }
+
     #[tokio::test]
     #[ignore = "needs an FTP server"]
     async fn transfer_failure_and_cancel() {

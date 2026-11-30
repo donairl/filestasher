@@ -18,6 +18,9 @@ through jump hosts, and for FTP and FTPS servers, written in Rust with a
 - Type or paste a location into the bar above the list and press Enter to go
   there.
 - Upload files, with multipart upload for files larger than 32 MiB.
+- Transfers run four files at a time on S3 and SFTP, and a multipart upload
+  sends four parts at a time. FTP has one transfer connection per server, so
+  its files go one by one.
 - Download files and whole folders.
 - Image preview: double-click a PNG, JPEG, GIF, BMP, WebP, ICO or SVG file.
   Previous / Next (or the arrow keys) step through the folder's images.
@@ -285,6 +288,11 @@ cargo test
 ```
 
 The unit tests cover the configuration file and the pure helpers. The tests
-marked `#[ignore]` need a real SFTP or FTP server; each one says which
-environment variables it reads. S3 operations are verified manually against a
-real endpoint.
+marked `#[ignore]` need a real S3, SFTP or FTP server; each one says which
+environment variables it reads. For S3, any compatible server works, such as
+a local MinIO:
+
+```sh
+S3_TEST_ENDPOINT=http://localhost:9000 S3_TEST_ACCESS_KEY=minioadmin \
+S3_TEST_SECRET_KEY=minioadmin cargo test s3_parallel -- --ignored
+```
