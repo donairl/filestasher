@@ -39,7 +39,9 @@ through jump hosts, and for FTP and FTPS servers, written in Rust with a
 - Create folders. Rename files and folders.
 - Keyboard: F5 refresh, Backspace up, Enter open, Delete delete, F2 rename,
   Ctrl+C / Ctrl+X / Ctrl+V copy, cut and paste. They act on the list clicked
-  last, the server list or the local pane.
+  last, the server list or the local pane. Ctrl+H shows or hides hidden files.
+- Hidden files (names starting with a dot) are shown dimmed. The eye button,
+  or Ctrl+H, leaves them out of both lists; the choice is remembered.
 - Delete files and folders, always after a confirmation.
 - Transfer progress in the status bar.
 

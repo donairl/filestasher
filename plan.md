@@ -83,7 +83,7 @@ Tandai `[x]` saat selesai. Prioritas 1 selesai di cabang `feat/priority-1`.
   Pencarian sekarang hanya di folder aktif. Tambah mode "termasuk subfolder"
   memakai `list_all`, dengan hasil mengalir dan bisa dibatalkan.
 
-- [ ] **Tombol tampil/sembunyi berkas tersembunyi** (S)
+- [x] **Tombol tampil/sembunyi berkas tersembunyi** (S)
   0.4.0 selalu menampilkan dotfile dengan warna redup. Tambah toggle (Ctrl+H)
   dan simpan pilihannya.
 

@@ -157,6 +157,9 @@ impl ServerProfile {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Config {
+    /// Leave names starting with a dot out of the file lists (Ctrl+H).
+    #[serde(default)]
+    pub hide_hidden: bool,
     #[serde(default)]
     pub servers: Vec<ServerProfile>,
 }
@@ -239,6 +242,7 @@ mod tests {
 
     fn sample() -> Config {
         Config {
+            hide_hidden: true,
             servers: vec![
                 ServerProfile {
                     name: "minio".into(),

@@ -223,6 +223,9 @@ export component MainWindow inherits Window {
     in-out property <string> search-text;
     in property <string> search-info;
     callback search-changed(string);
+    // Whether names starting with a dot are listed, in both panes.
+    in property <bool> show-hidden: true;
+    callback toggle-hidden();
     // 0 = name, 1 = size, 2 = modified
     in property <int> sort-column: 2;
     in property <bool> sort-descending: true;
@@ -481,6 +484,8 @@ export component MainWindow inherits Window {
                 root.clip-copy(ev.text == "x");
             } else if (ev.modifiers.control && ev.text == "v" && !root.keys-local && root.can-paste) {
                 root.paste();
+            } else if (ev.modifiers.control && ev.text == "h") {
+                root.toggle-hidden();
             } else {
                 return reject;
             }
@@ -761,6 +766,14 @@ export component MainWindow inherits Window {
                     tooltip: "Search";
                     clicked => {
                         root.search-open = true;
+                    }
+                }
+
+IconButton {
+                    icon: root.show-hidden ? @image-url("icons/eye.svg") : @image-url("icons/eye-off.svg");
+                    tooltip: root.show-hidden ? "Hide hidden files (Ctrl+H)" : "Show hidden files (Ctrl+H)";
+                    clicked => {
+                        root.toggle-hidden();
                     }
                 }
 
@@ -1163,6 +1176,14 @@ export component MainWindow inherits Window {
                         tooltip: "Refresh";
                         clicked => {
                             root.local-refresh();
+                        }
+                    }
+
+                    IconButton {
+                        icon: root.show-hidden ? @image-url("icons/eye.svg") : @image-url("icons/eye-off.svg");
+                        tooltip: root.show-hidden ? "Hide hidden files (Ctrl+H)" : "Show hidden files (Ctrl+H)";
+                        clicked => {
+                            root.toggle-hidden();
                         }
                     }
 

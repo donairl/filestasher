@@ -77,6 +77,16 @@ impl Tab {
         !self.prefix.is_empty() || (self.bucket.is_some() && !self.pinned_bucket)
     }
 
+    /// Never keep a selection the user can no longer see.
+    fn drop_unseen_selection(&mut self, hide_hidden: bool) {
+        let needle = self.needle();
+        for (e, sel) in self.entries.iter().zip(self.selected.iter_mut()) {
+            if *sel && !shown(&e.name, &needle, hide_hidden) {
+                *sel = false;
+            }
+        }
+    }
+
     fn selected_entries(&self) -> Vec<Entry> {
         self.entries
             .iter()
@@ -116,6 +126,17 @@ struct TransferFile {
 // MDTM (always UTC) for the compared files if that bites.
 fn is_unchanged(src: Stat, dest: Stat) -> bool {
     src.0 == dest.0 && matches!((src.1, dest.1), (Some(s), Some(d)) if d >= s)
+}
+
+/// Names starting with a dot are hidden by convention.
+fn is_hidden(name: &str) -> bool {
+    name.starts_with('.')
+}
+
+/// Whether a list shows `name`: it contains `needle` (lower case, empty for
+/// no search), and it is not hidden while hidden files are left out.
+fn shown(name: &str, needle: &str, hide_hidden: bool) -> bool {
+    !(hide_hidden && is_hidden(name)) && (needle.is_empty() || name.to_lowercase().contains(needle))
 }
 
 /// Modification time of local metadata, in Unix seconds.
@@ -351,6 +372,9 @@ impl NameMode {
 #[derive(Default)]
 struct State {
     config: Config,
+    /// The config file was read, or did not exist yet. When it could not be
+    /// parsed, view settings are not written over it.
+    config_loaded: bool,
     config_path: PathBuf,
     tabs: Vec<Tab>,
     active: Option<usize>,
@@ -687,10 +711,11 @@ impl App {
             let mut visible = Vec::new();
             let mut rows = Vec::new();
             let mut info = String::new();
+            let hide = st.config.hide_hidden;
             if let Some(t) = st.active_tab() {
                 let lowered = t.needle();
                 for (i, (e, sel)) in t.entries.iter().zip(&t.selected).enumerate() {
-                    if lowered.is_empty() || e.name.to_lowercase().contains(&lowered) {
+                    if shown(&e.name, &lowered, hide) {
                         visible.push(i);
                         rows.push(file_row(e, t.bucket.is_some(), *sel));
                     }
@@ -730,20 +755,39 @@ impl App {
     fn search_changed(&self, text: &str) {
         {
             let mut st = self.state.borrow_mut();
+            let hide = st.config.hide_hidden;
             let Some(t) = st.active_tab_mut() else { return };
             t.filter = text.to_string();
-            // Never keep a selection the user can no longer see.
-            let needle = t.needle();
-            if !needle.is_empty() {
-                for (e, sel) in t.entries.iter().zip(t.selected.iter_mut()) {
-                    if *sel && !e.name.to_lowercase().contains(&needle) {
-                        *sel = false;
-                    }
-                }
-            }
+            t.drop_unseen_selection(hide);
         }
         self.sync_view();
         self.continue_search();
+    }
+
+    /// Ctrl+H: shows or leaves out hidden files in both lists, and remembers
+    /// the choice.
+    fn toggle_hidden(&self) {
+        let saved = {
+            let mut st = self.state.borrow_mut();
+            st.config.hide_hidden = !st.config.hide_hidden;
+            let hide = st.config.hide_hidden;
+            for t in &mut st.tabs {
+                t.drop_unseen_selection(hide);
+            }
+            if st.config_loaded {
+                st.config.save_to(&st.config_path)
+            } else {
+                Ok(())
+            }
+        };
+        self.ui()
+            .set_show_hidden(!self.state.borrow().config.hide_hidden);
+        self.sync_view();
+        self.local_load();
+        // The lists follow the choice even when it cannot be remembered.
+        if let Err(e) = saved {
+            self.notify(format!("Could not save the setting: {e:#}"));
+        }
     }
 
     /// Loads the next page when the active tab has a search and more pages.
@@ -1827,7 +1871,7 @@ impl App {
                 name: e.name.as_str().into(),
                 is_dir: e.is_dir,
                 is_image: !e.is_dir && is_image(&e.name),
-                is_hidden: e.name.starts_with('.'),
+                is_hidden: is_hidden(&e.name),
                 size: if e.is_dir {
                     SharedString::new()
                 } else {
@@ -1848,13 +1892,25 @@ impl App {
     /// Like [`App::local_load`]; `status` replaces the item count, to keep
     /// the result of the operation that caused the reload.
     fn local_load_with_status(&self, status: Option<String>) {
-        let (dir, generation) = {
+        let (dir, generation, hide) = {
             let mut st = self.state.borrow_mut();
             st.local_generation += 1;
-            (st.local_dir.clone(), st.local_generation)
+            (
+                st.local_dir.clone(),
+                st.local_generation,
+                st.config.hide_hidden,
+            )
         };
         self.rt.spawn_blocking(move || {
-            let result = read_local_dir(&dir);
+            // (entries, how many hidden ones were left out)
+            let result = read_local_dir(&dir).map(|mut entries| {
+                let before = entries.len();
+                if hide {
+                    entries.retain(|e| !is_hidden(&e.name));
+                }
+                let left_out = before - entries.len();
+                (entries, left_out)
+            });
             on_ui(move |app| {
                 {
                     let mut st = app.state.borrow_mut();
@@ -1862,9 +1918,14 @@ impl App {
                         return;
                     }
                     match result {
-                        Ok(entries) => {
-                            st.local_status =
-                                status.unwrap_or_else(|| format!("{} item(s)", entries.len()));
+                        Ok((entries, left_out)) => {
+                            st.local_status = status.unwrap_or_else(|| {
+                                let mut s = format!("{} item(s)", entries.len());
+                                if left_out > 0 {
+                                    s.push_str(&format!(", {left_out} hidden"));
+                                }
+                                s
+                            });
                             st.local_selected = vec![false; entries.len()];
                             st.local_entries = entries;
                             let st = &mut *st;
@@ -2679,7 +2740,7 @@ fn file_row(e: &Entry, in_bucket: bool, selected: bool) -> FileEntry {
         name: e.name.as_str().into(),
         is_dir: e.is_dir,
         is_image: !e.is_dir && in_bucket && is_image(&e.name),
-        is_hidden: e.name.starts_with('.'),
+        is_hidden: is_hidden(&e.name),
         size: if e.is_dir {
             SharedString::new()
         } else {
@@ -2995,6 +3056,7 @@ fn main() -> Result<()> {
                             .into();
                     }
                     state.config = cfg;
+                    state.config_loaded = true;
                 }
                 Err(e) => state.global_status = format!("Config error: {e:#}"),
             }
@@ -3003,6 +3065,7 @@ fn main() -> Result<()> {
         Err(e) => state.global_status = format!("Config error: {e:#}"),
     }
 
+    ui.set_show_hidden(!state.config.hide_hidden);
     let entries = Rc::new(VecModel::<FileEntry>::default());
     ui.set_editor_font(monospace_font().into());
     ui.set_entries(ModelRc::from(entries.clone()));
@@ -3061,6 +3124,7 @@ fn main() -> Result<()> {
     ui.on_refresh(|| with_app(|a| a.refresh()));
     ui.on_load_more(|| with_app(|a| a.load_more()));
     ui.on_search_changed(|text| with_app(|a| a.search_changed(&text)));
+    ui.on_toggle_hidden(|| with_app(|a| a.toggle_hidden()));
     ui.on_sort_by(|column| with_app(|a| a.sort_by(SortColumn::from_index(column))));
     ui.on_local_sort_by(|column| with_app(|a| a.local_sort_by(SortColumn::from_index(column))));
     ui.on_upload(|| with_app(|a| a.upload()));
@@ -3205,6 +3269,18 @@ mod tests {
             "{}",
             plan.conflict_text()
         );
+    }
+
+    #[test]
+    fn hidden_files_and_search() {
+        assert!(shown(".env", "", false));
+        assert!(!shown(".env", "", true));
+        assert!(shown("Readme.md", "", true));
+        // The search is case-insensitive; the needle is already lower case.
+        assert!(shown("Readme.md", "read", true));
+        assert!(!shown("Readme.md", "env", false));
+        assert!(!shown(".env", "env", true));
+        assert!(shown(".env", "env", false));
     }
 
     #[test]
